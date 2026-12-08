@@ -1,7 +1,21 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { arApi, BankAccount, submitPaymentBatch } from '@/lib/ar-api';
+import { useState, useEffect, useMemo, useRef, useCallback, Suspense } from 'react';
+import { createPortal } from 'react-dom';
+import {
+    arApi,
+    BankAccount,
+    PaymentBatch,
+    PaymentBatchItemPayload,
+    submitPaymentBatch,
+    getMyPaymentBatches,
+    getPaymentBatchById,
+    updatePendingPaymentBatch,
+    submitDraftPaymentBatch,
+    cancelPaymentBatch,
+    formatARCurrency,
+    formatARDate,
+} from '@/lib/ar-api';
 import { useAuth } from '@/contexts/AuthContext';
 import { FinanceRole } from '@/types/user.types';
 import {
@@ -11,11 +25,11 @@ import {
     Shield, Globe, Power, Eye, Pencil, List, Hash, Send,
     Zap, AlertCircle, IndianRupee, Clock, Filter, ChevronDown, Mail,
     FileSpreadsheet, FileText, Banknote, Download, FileCode,
-    UserPlus, Sparkles, Copy, RotateCcw
+    UserPlus, Sparkles, Copy, RotateCcw, Save, FolderOpen
 } from 'lucide-react';
 import { format } from 'date-fns';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
     PaymentRow,
     downloadICICICMS, downloadStandardPayment,
@@ -143,8 +157,10 @@ const ModeBadge = ({ mode }: { mode: string }) => {
     );
 };
 
-export default function PaymentsPage() {
+function PaymentsPageContent() {
     const router = useRouter();
+    const searchParams = useSearchParams();
+    const draftIdParam = searchParams.get('draftId');
     const { user } = useAuth();
     const isAdmin = user?.financeRole === FinanceRole.FINANCE_ADMIN;
     const DEFAULT_EMAIL = 'naveen.n@kardex.com';
@@ -158,6 +174,15 @@ export default function PaymentsPage() {
     const [globalDate, setGlobalDate] = useState(format(new Date(), 'yyyy-MM-dd'));
     const [globalMode, setGlobalMode] = useState<'NFT' | 'RTI' | 'FT'>('NFT');
     const [submittingBatch, setSubmittingBatch] = useState(false);
+    const [savingDraft, setSavingDraft] = useState(false);
+    const [batchNotes, setBatchNotes] = useState('');
+    const [drafts, setDrafts] = useState<PaymentBatch[]>([]);
+    const [loadingDrafts, setLoadingDrafts] = useState(false);
+    const [showDraftsPanel, setShowDraftsPanel] = useState(false);
+    const [editingDraft, setEditingDraft] = useState<{ id: string; batchNumber: string; updatedAt?: string } | null>(null);
+    const [loadingDraftId, setLoadingDraftId] = useState<string | null>(null);
+    const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
+    const [submittingDraftId, setSubmittingDraftId] = useState<string | null>(null);
     const [exportFormat, setExportFormat] = useState<'HDFC' | 'DB'>('HDFC');
     const [benEmailIds, setBenEmailIds] = useState<string[]>([DEFAULT_EMAIL]);
     const [newEmailInput, setNewEmailInput] = useState('');
@@ -178,6 +203,7 @@ export default function PaymentsPage() {
     const dropdownRef = useRef<HTMLDivElement>(null);
     const downloadMenuRef = useRef<HTMLDivElement>(null);
     const searchInputRef = useRef<HTMLInputElement>(null);
+    const loadedDraftParamRef = useRef<string | null>(null);
 
     // Click outside handler for vendor dropdown & download menu
     useEffect(() => {
@@ -241,9 +267,22 @@ export default function PaymentsPage() {
         return result;
     }, [accounts, vendorSearchQuery, currencyFilter]);
 
+    const loadDrafts = useCallback(async () => {
+        try {
+            setLoadingDrafts(true);
+            const data = await getMyPaymentBatches('DRAFT');
+            setDrafts(data);
+        } catch (error) {
+            console.error('Failed to load saved drafts:', error);
+        } finally {
+            setLoadingDrafts(false);
+        }
+    }, []);
+
     useEffect(() => {
         loadBankAccounts();
-    }, []);
+        loadDrafts();
+    }, [loadDrafts]);
 
     const loadBankAccounts = async () => {
         try {
@@ -257,6 +296,89 @@ export default function PaymentsPage() {
             setLoading(false);
         }
     };
+
+    const hydrateDraftIntoBuilder = useCallback((batch: PaymentBatch, availableAccounts: BankAccount[]) => {
+        if (batch.status !== 'DRAFT') {
+            toast.info(`Batch ${batch.batchNumber} has already been submitted`);
+            router.push(`/finance/bank-accounts/payment-batches/${batch.id}`);
+            return;
+        }
+
+        const hydratedPayments: PendingPayment[] = batch.items.map(item => {
+            const matchedAccount = item.bankAccountId
+                ? availableAccounts.find(a => a.id === item.bankAccountId) || null
+                : null;
+
+            let resolvedAccountNumber = item.accountNumber;
+            if (matchedAccount && matchedAccount.otherAccountNumbers && matchedAccount.otherAccountNumbers.length > 0) {
+                if (item.accountNumber !== matchedAccount.accountNumber) {
+                    const secMatch = matchedAccount.otherAccountNumbers.find(num => {
+                        const [accNum, ifsc] = num.includes('|') ? num.split('|') : [num, ''];
+                        return accNum === item.accountNumber && (!ifsc || ifsc === item.ifscCode);
+                    });
+                    if (secMatch) {
+                        resolvedAccountNumber = secMatch;
+                    }
+                }
+            }
+
+            const parsedDate = item.valueDate ? new Date(item.valueDate) : new Date();
+            return {
+                tempId: item.id || crypto.randomUUID?.() || Math.random().toString(36).substring(2, 11),
+                bankAccount: matchedAccount,
+                isManual: Boolean(item.isManual || !matchedAccount),
+                vendorName: item.vendorName,
+                bpCode: item.bpCode || matchedAccount?.bpCode || '',
+                nickName: item.nickName || matchedAccount?.nickName || '',
+                accountNumber: resolvedAccountNumber,
+                ifscCode: item.ifscCode,
+                bankName: item.bankName || '',
+                amount: Number(item.amount) || 0,
+                emailId: item.emailId || '',
+                valueDate: !isNaN(parsedDate.getTime()) ? parsedDate : new Date(),
+                transactionMode: (item.transactionMode as 'NFT' | 'RTI' | 'FT') || 'NFT',
+                accountType: item.accountType || matchedAccount?.accountType || 'Current',
+            };
+        });
+
+        setSubmittedBatch(null);
+        setEditingDraft({
+            id: batch.id,
+            batchNumber: batch.batchNumber,
+            updatedAt: batch.updatedAt || batch.requestedAt,
+        });
+        setCurrencyFilter((batch.currency || 'INR').toUpperCase());
+        setExportFormat(batch.exportFormat === 'DB' ? 'DB' : 'HDFC');
+        setBatchNotes(batch.notes || '');
+        setBenEmailIds(batch.benEmailIds && batch.benEmailIds.length > 0 ? batch.benEmailIds : [DEFAULT_EMAIL]);
+        setPendingPayments(hydratedPayments);
+        setShowDraftsPanel(false);
+    }, [router]);
+
+    const handleSelectDraft = useCallback(async (id: string, syncUrl = true) => {
+        setLoadingDraftId(id);
+        try {
+            const batch = await getPaymentBatchById(id);
+            hydrateDraftIntoBuilder(batch, accounts);
+            if (syncUrl) {
+                loadedDraftParamRef.current = id;
+                router.replace(`/finance/bank-accounts/payments?draftId=${id}`, { scroll: false });
+            }
+            toast.success(`Loaded draft ${batch.batchNumber} for editing`);
+        } catch (error: any) {
+            console.error('Failed to load draft:', error);
+            toast.error(error?.response?.data?.error || 'Failed to load draft');
+        } finally {
+            setLoadingDraftId(null);
+        }
+    }, [accounts, hydrateDraftIntoBuilder, router]);
+
+    useEffect(() => {
+        if (!loading && draftIdParam && loadedDraftParamRef.current !== draftIdParam) {
+            loadedDraftParamRef.current = draftIdParam;
+            handleSelectDraft(draftIdParam, false);
+        }
+    }, [loading, draftIdParam, handleSelectDraft]);
 
     const addVendor = (account: BankAccount) => {
         const newPayment: PendingPayment = {
@@ -433,11 +555,168 @@ export default function PaymentsPage() {
         toast.info('Applied global settings to all rows');
     };
 
+    const buildBatchItemsPayload = useCallback((): PaymentBatchItemPayload[] => {
+        return pendingPayments.map(p => {
+            const rawAcc = p.accountNumber || '';
+            const cleanAcc = rawAcc.includes('|') ? rawAcc.split('|')[0] : rawAcc;
+            const cleanIfsc = rawAcc.includes('|') ? rawAcc.split('|')[1] : p.ifscCode;
+            const cleanBank = rawAcc.includes('|') ? rawAcc.split('|')[2] : p.bankName;
+            const safeDate = p.valueDate && !isNaN(p.valueDate.getTime()) ? p.valueDate : new Date();
+
+            return {
+                bankAccountId: p.bankAccount?.id || undefined,
+                isManual: !!p.isManual,
+                vendorName: p.vendorName || '',
+                accountNumber: cleanAcc,
+                ifscCode: cleanIfsc || '',
+                bankName: cleanBank || '',
+                bpCode: p.bpCode || undefined,
+                emailId: p.emailId?.trim() || undefined,
+                accountType: p.accountType || undefined,
+                amount: p.amount || 0,
+                transactionMode: p.transactionMode || 'NFT',
+                valueDate: safeDate.toISOString(),
+            };
+        });
+    }, [pendingPayments]);
+
+    const validateRequiredPayeeFields = useCallback((): boolean => {
+        const missingFieldRow = pendingPayments.findIndex(p => {
+            const rawAcc = p.accountNumber || '';
+            const cleanAcc = rawAcc.includes('|') ? rawAcc.split('|')[0] : rawAcc;
+            const cleanIfsc = rawAcc.includes('|') ? rawAcc.split('|')[1] : p.ifscCode;
+            const cleanBank = rawAcc.includes('|') ? rawAcc.split('|')[2] : p.bankName;
+            return !p.vendorName?.trim() || !cleanAcc.trim() || !cleanIfsc?.trim() || !cleanBank?.trim();
+        });
+        if (missingFieldRow !== -1) {
+            toast.error(`Row ${missingFieldRow + 1} is missing required vendor/bank details`);
+            return false;
+        }
+        return true;
+    }, [pendingPayments]);
+
+    const resetDraftEditorState = useCallback(() => {
+        loadedDraftParamRef.current = null;
+        setEditingDraft(null);
+        setPendingPayments([]);
+        setBatchNotes('');
+        setBenEmailIds([DEFAULT_EMAIL]);
+        setShowPreview(false);
+        if (draftIdParam) {
+            router.replace('/finance/bank-accounts/payments', { scroll: false });
+        }
+    }, [draftIdParam, router]);
+
+    const handleSaveDraft = async () => {
+        if (pendingPayments.length === 0) {
+            toast.error('Add at least one payment row to save as draft');
+            return;
+        }
+        if (!validateRequiredPayeeFields()) return;
+        if (pendingPayments.some(p => (p.amount ?? 0) < 0)) {
+            toast.error('Payment amounts cannot be negative');
+            return;
+        }
+
+        setSavingDraft(true);
+        try {
+            const items = buildBatchItemsPayload();
+            const currency = currencyFilter !== 'ALL' ? currencyFilter : 'INR';
+            const payloadBenEmails = exportFormat === 'HDFC' ? benEmailIds : [];
+
+            if (editingDraft) {
+                const res = await updatePendingPaymentBatch(editingDraft.id, {
+                    items,
+                    replaceItems: true,
+                    currency,
+                    exportFormat,
+                    notes: batchNotes.trim() || undefined,
+                    benEmailIds: payloadBenEmails,
+                });
+                setEditingDraft({
+                    id: res.batch.id,
+                    batchNumber: res.batch.batchNumber,
+                    updatedAt: res.batch.updatedAt || res.batch.requestedAt,
+                });
+                await loadDrafts();
+                toast.success(`Draft ${res.batch.batchNumber} updated!`);
+            } else {
+                const res = await submitPaymentBatch({
+                    items,
+                    currency,
+                    exportFormat,
+                    notes: batchNotes.trim() || undefined,
+                    benEmailIds: payloadBenEmails,
+                    status: 'DRAFT',
+                });
+                loadedDraftParamRef.current = res.batch.id;
+                setEditingDraft({
+                    id: res.batch.id,
+                    batchNumber: res.batch.batchNumber,
+                    updatedAt: res.batch.updatedAt || res.batch.requestedAt,
+                });
+                router.replace(`/finance/bank-accounts/payments?draftId=${res.batch.id}`, { scroll: false });
+                await loadDrafts();
+                toast.success(`Saved as draft ${res.batch.batchNumber}. You can edit or submit anytime.`);
+            }
+        } catch (error: any) {
+            console.error('Save draft failed:', error);
+            toast.error(error?.response?.data?.error || 'Failed to save draft');
+        } finally {
+            setSavingDraft(false);
+        }
+    };
+
+    const handleDeleteDraft = async (id: string, batchNumber: string) => {
+        if (!confirm(`Delete saved draft ${batchNumber}? This cannot be undone.`)) return;
+        setDeletingDraftId(id);
+        try {
+            await cancelPaymentBatch(id);
+            toast.success(`Draft ${batchNumber} deleted`);
+            if (editingDraft?.id === id) {
+                resetDraftEditorState();
+            }
+            await loadDrafts();
+        } catch (error: any) {
+            toast.error(error?.response?.data?.error || 'Failed to delete draft');
+        } finally {
+            setDeletingDraftId(null);
+        }
+    };
+
+    const handleSubmitSavedDraft = async (draft: PaymentBatch) => {
+        setSubmittingDraftId(draft.id);
+        try {
+            const result = await submitDraftPaymentBatch(draft.id);
+            setSubmittedBatch({ id: result.batch.id, batchNumber: result.batch.batchNumber });
+            if (editingDraft?.id === draft.id) {
+                resetDraftEditorState();
+            }
+            await loadDrafts();
+            toast.success(`Batch ${result.batch.batchNumber} submitted for admin approval!`, {
+                action: {
+                    label: 'View / Edit Batch',
+                    onClick: () => router.push(`/finance/bank-accounts/payment-batches/${result.batch.id}`)
+                },
+                duration: 10000,
+            });
+        } catch (error: any) {
+            const msg = error?.response?.data?.error || 'Failed to submit draft';
+            toast.error(msg);
+            if (error?.response?.status === 400) {
+                await handleSelectDraft(draft.id);
+            }
+        } finally {
+            setSubmittingDraftId(null);
+        }
+    };
+
     const handleSubmitForApproval = async () => {
         if (pendingPayments.length === 0) {
             toast.error('Add at least one payment to submit');
             return;
         }
+        if (!validateRequiredPayeeFields()) return;
         const invalid = pendingPayments.some(p => !p.amount || p.amount <= 0);
         if (invalid) {
             toast.error('All payments must have an amount greater than zero');
@@ -445,31 +724,28 @@ export default function PaymentsPage() {
         }
         setSubmittingBatch(true);
         try {
-            const items = pendingPayments.map(p => {
-                const rawAcc = p.accountNumber || '';
-                const cleanAcc = rawAcc.includes('|') ? rawAcc.split('|')[0] : rawAcc;
-                const cleanIfsc = rawAcc.includes('|') ? rawAcc.split('|')[1] : p.ifscCode;
-                const cleanBank = rawAcc.includes('|') ? rawAcc.split('|')[2] : p.bankName;
-                return {
-                    bankAccountId: p.bankAccount?.id || undefined,
-                    isManual: !!p.isManual,
-                    vendorName: p.vendorName!,
-                    accountNumber: cleanAcc,
-                    ifscCode: cleanIfsc!,
-                    bankName: cleanBank!,
-                    bpCode: p.bpCode || undefined,
-                    emailId: exportFormat === 'HDFC'
-                        ? (Array.from(new Set([p.emailId?.trim(), ...benEmailIds].filter(Boolean))).join(';').substring(0, 100) || undefined)
-                        : (p.emailId || undefined),
-                    accountType: p.accountType || undefined,
-                    amount: p.amount!,
-                    transactionMode: p.transactionMode!,
-                    valueDate: p.valueDate ? p.valueDate.toISOString() : new Date().toISOString(),
-                };
-            });
-
+            const items = buildBatchItemsPayload();
             const currency = currencyFilter !== 'ALL' ? currencyFilter : 'INR';
-            const result = await submitPaymentBatch({ items, currency, exportFormat });
+            const payloadBenEmails = exportFormat === 'HDFC' ? benEmailIds : [];
+
+            const result = editingDraft
+                ? await submitDraftPaymentBatch(editingDraft.id, {
+                    items,
+                    replaceItems: true,
+                    currency,
+                    exportFormat,
+                    notes: batchNotes.trim() || undefined,
+                    benEmailIds: payloadBenEmails,
+                })
+                : await submitPaymentBatch({
+                    items,
+                    currency,
+                    exportFormat,
+                    notes: batchNotes.trim() || undefined,
+                    benEmailIds: payloadBenEmails,
+                    status: 'PENDING',
+                });
+
             setSubmittedBatch({ id: result.batch.id, batchNumber: result.batch.batchNumber });
             toast.success(`Batch ${result.batch.batchNumber} submitted for admin approval!`, {
                 action: {
@@ -478,7 +754,8 @@ export default function PaymentsPage() {
                 },
                 duration: 10000,
             });
-            setPendingPayments([]);
+            resetDraftEditorState();
+            await loadDrafts();
         } catch (error: any) {
             console.error('Submit failed:', error);
             toast.error(error?.response?.data?.error || 'Failed to submit batch');
@@ -762,6 +1039,36 @@ export default function PaymentsPage() {
 
                 <div className="flex items-center gap-2 overflow-x-auto pb-1 -mb-1 lg:pb-0 lg:mb-0 no-scrollbar shrink-0">
                     <div className="flex items-center gap-2 flex-nowrap">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => setShowDraftsPanel(v => !v)}
+                            className={cn(
+                                "rounded-xl border text-xs font-bold h-9 px-3.5 shadow-sm transition-all whitespace-nowrap",
+                                showDraftsPanel
+                                    ? "bg-[#B18E63] text-white border-[#B18E63] hover:bg-[#976E44]"
+                                    : "bg-white border-[#CE9F6B]/40 text-[#976E44] hover:bg-[#CE9F6B]/10"
+                            )}
+                        >
+                            <FolderOpen className="w-3.5 h-3.5 mr-1.5" />
+                            Saved Drafts
+                            <span className={cn(
+                                "ml-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-black tabular-nums",
+                                showDraftsPanel ? "bg-white/20 text-white" : "bg-[#CE9F6B]/15 text-[#976E44]"
+                            )}>
+                                {drafts.length}
+                            </span>
+                        </Button>
+                        <Link href="/finance/bank-accounts/payment-batches">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                className="rounded-xl border border-[#AEBFC3]/40 bg-white text-[#546A7A] hover:bg-slate-50 text-xs font-bold h-9 px-3.5 shadow-sm whitespace-nowrap"
+                            >
+                                <Shield className="w-3.5 h-3.5 mr-1.5 text-[#6F8A9D]" />
+                                Payment Batches
+                            </Button>
+                        </Link>
                         <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-[#AEBFC3]/30 shadow-sm whitespace-nowrap">
                             <Clock className="w-3.5 h-3.5 text-[#CE9F6B]" />
                             <span className="text-[10px] font-black text-[#546A7A] uppercase tracking-wider">{exportFormat}</span>
@@ -775,6 +1082,247 @@ export default function PaymentsPage() {
                     </div>
                 </div>
             </div>
+
+            {/* ================================================================ */}
+            {/* ACTIVE DRAFT EDITING BANNER */}
+            {/* ================================================================ */}
+            {editingDraft && (
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-[#CE9F6B]/15 via-[#B18E63]/10 to-[#546A7A]/10 border border-[#CE9F6B]/50 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 duration-300 shadow-sm">
+                    <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#B18E63] to-[#976E44] flex items-center justify-center shrink-0 shadow-md">
+                            <Pencil className="w-4.5 h-4.5 text-white" />
+                        </div>
+                        <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                                <p className="font-black text-[#7A5A38] text-sm">Editing Draft: {editingDraft.batchNumber}</p>
+                                <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-300">
+                                    Draft Mode
+                                </span>
+                            </div>
+                            <p className="text-xs text-[#5D6E73] mt-0.5">
+                                Modify payees, amounts, dates, or format below, then save updates or submit for approval.
+                                {editingDraft.updatedAt && ` • Last saved ${formatARDate(editingDraft.updatedAt)}`}
+                            </p>
+                        </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        <Button
+                            type="button"
+                            size="sm"
+                            onClick={handleSaveDraft}
+                            disabled={savingDraft || pendingPayments.length === 0}
+                            className="bg-[#976E44] hover:bg-[#7A5A38] text-white rounded-xl font-bold text-xs shadow-sm"
+                        >
+                            {savingDraft ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <Save className="w-3.5 h-3.5 mr-1.5" />}
+                            Save Draft
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                                if (confirm('Exit draft mode and start a new empty batch? Saved draft changes will remain in Saved Drafts.')) {
+                                    resetDraftEditorState();
+                                }
+                            }}
+                            className="border-[#CE9F6B]/50 text-[#7A5A38] hover:bg-white rounded-xl font-bold text-xs"
+                        >
+                            <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
+                            New Batch
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleDeleteDraft(editingDraft.id, editingDraft.batchNumber)}
+                            disabled={deletingDraftId === editingDraft.id}
+                            className="text-red-500 hover:text-red-600 hover:bg-red-50 rounded-xl font-bold text-xs"
+                        >
+                            {deletingDraftId === editingDraft.id ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5 mr-1.5" />}
+                            Delete Draft
+                        </Button>
+                    </div>
+                </div>
+            )}
+
+            {/* ================================================================ */}
+            {/* SAVED DRAFTS PANEL / COMPACT BAR */}
+            {/* ================================================================ */}
+            {(showDraftsPanel || (drafts.length > 0 && !editingDraft)) && (
+                <div className="bg-white rounded-2xl border border-[#CE9F6B]/35 shadow-[0_4px_24px_rgba(0,0,0,0.04)] overflow-hidden animate-in fade-in duration-300">
+                    <div className="px-5 py-3.5 bg-gradient-to-r from-[#CE9F6B]/10 via-[#B18E63]/5 to-slate-50 border-b border-[#CE9F6B]/20 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#CE9F6B] to-[#976E44] flex items-center justify-center shadow-sm">
+                                <FolderOpen className="w-4 h-4 text-white" />
+                            </div>
+                            <div>
+                                <p className="text-xs font-black text-[#546A7A] uppercase tracking-wider flex items-center gap-2">
+                                    Saved Drafts
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-[#CE9F6B]/20 text-[#976E44] font-black">
+                                        {drafts.length}
+                                    </span>
+                                </p>
+                                <p className="text-[11px] text-slate-500">
+                                    Resume editing a saved draft or submit it directly for approval
+                                </p>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={loadDrafts}
+                                disabled={loadingDrafts}
+                                className="h-8 px-2.5 text-xs text-slate-500 hover:text-[#976E44] rounded-lg"
+                                title="Refresh Drafts"
+                            >
+                                <RefreshCcw className={cn("w-3.5 h-3.5", loadingDrafts && "animate-spin")} />
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => setShowDraftsPanel(v => !v)}
+                                className="h-8 px-3 rounded-xl text-xs font-bold border-[#CE9F6B]/40 text-[#976E44] hover:bg-[#CE9F6B]/10"
+                            >
+                                {showDraftsPanel ? 'Hide Drafts' : `View Drafts (${drafts.length})`}
+                                <ChevronDown className={cn("w-3.5 h-3.5 ml-1.5 transition-transform", showDraftsPanel && "rotate-180")} />
+                            </Button>
+                        </div>
+                    </div>
+
+                    {showDraftsPanel && (
+                        <div className="p-4">
+                            {loadingDrafts ? (
+                                <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400 font-semibold">
+                                    <Loader2 className="w-4 h-4 animate-spin text-[#B18E63]" />
+                                    Loading saved drafts...
+                                </div>
+                            ) : drafts.length === 0 ? (
+                                <div className="py-8 text-center space-y-2">
+                                    <FolderOpen className="w-8 h-8 text-slate-300 mx-auto" />
+                                    <p className="text-sm font-bold text-slate-500">No saved drafts yet</p>
+                                    <p className="text-xs text-slate-400">Add vendors below and click &ldquo;Save as Draft&rdquo; to save your progress for later.</p>
+                                </div>
+                            ) : (
+                                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                                    {drafts.map(draft => {
+                                        const isCurrent = editingDraft?.id === draft.id;
+                                        const isZeroAmount = Number(draft.totalAmount) <= 0 || draft.items?.some(i => Number(i.amount) <= 0);
+                                        return (
+                                            <div
+                                                key={draft.id}
+                                                className={cn(
+                                                    "rounded-2xl border p-4 transition-all flex flex-col justify-between gap-3",
+                                                    isCurrent
+                                                        ? "border-[#B18E63] bg-[#CE9F6B]/8 ring-1 ring-[#B18E63]/30"
+                                                        : "border-slate-200 bg-slate-50/50 hover:bg-white hover:border-[#CE9F6B]/50 hover:shadow-md"
+                                                )}
+                                            >
+                                                <div className="space-y-2">
+                                                    <div className="flex items-start justify-between gap-2">
+                                                        <div className="min-w-0">
+                                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                                <span className="font-black text-sm text-[#546A7A]">{draft.batchNumber}</span>
+                                                                {isCurrent && (
+                                                                    <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#B18E63] text-white">
+                                                                        Active
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            <p className="text-[10px] text-slate-400 font-medium mt-0.5">
+                                                                Updated {formatARDate(draft.updatedAt || draft.requestedAt)}
+                                                            </p>
+                                                        </div>
+                                                        <div className="flex items-center gap-1 shrink-0">
+                                                            {draft.exportFormat && (
+                                                                <span className="text-[9px] font-black px-2 py-0.5 rounded bg-white border border-slate-200 text-[#6F8A9D]">
+                                                                    {draft.exportFormat}
+                                                                </span>
+                                                            )}
+                                                            <span className="text-[9px] font-black px-2 py-0.5 rounded bg-[#546A7A] text-white">
+                                                                {draft.currency || 'INR'}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+
+                                                    {draft.notes && (
+                                                        <p className="text-xs font-medium text-[#5D6E73] bg-white px-2.5 py-1.5 rounded-lg border border-slate-100 line-clamp-1" title={draft.notes}>
+                                                            {draft.notes}
+                                                        </p>
+                                                    )}
+
+                                                    <div className="flex items-center justify-between text-xs pt-1">
+                                                        <span className="text-slate-500 font-semibold">{draft.totalItems} payee{draft.totalItems !== 1 ? 's' : ''}</span>
+                                                        <span className="font-black text-[#546A7A] text-sm">
+                                                            {formatARCurrency(Number(draft.totalAmount), draft.currency)}
+                                                        </span>
+                                                    </div>
+
+                                                    {isZeroAmount && (
+                                                        <p className="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1 flex items-center gap-1">
+                                                            <AlertCircle className="w-3 h-3 shrink-0" />
+                                                            Needs amounts entered before submit
+                                                        </p>
+                                                    )}
+                                                </div>
+
+                                                <div className="flex items-center gap-2 pt-2 border-t border-slate-200/70">
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="outline"
+                                                        onClick={() => handleSelectDraft(draft.id)}
+                                                        disabled={loadingDraftId === draft.id}
+                                                        className="flex-1 h-8 rounded-xl text-[11px] font-bold border-[#B18E63]/40 text-[#976E44] hover:bg-[#B18E63] hover:text-white"
+                                                    >
+                                                        {loadingDraftId === draft.id ? (
+                                                            <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                                        ) : (
+                                                            <Pencil className="w-3 h-3 mr-1" />
+                                                        )}
+                                                        Edit
+                                                    </Button>
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        onClick={() => handleSubmitSavedDraft(draft)}
+                                                        disabled={submittingDraftId === draft.id}
+                                                        className="flex-1 h-8 rounded-xl text-[11px] font-bold bg-gradient-to-r from-[#4F6A64] to-[#82A094] text-white hover:brightness-105 border-0"
+                                                    >
+                                                        {submittingDraftId === draft.id ? (
+                                                            <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                                        ) : (
+                                                            <Send className="w-3 h-3 mr-1" />
+                                                        )}
+                                                        Submit
+                                                    </Button>
+                                                    <Button
+                                                        type="button"
+                                                        size="icon"
+                                                        variant="ghost"
+                                                        onClick={() => handleDeleteDraft(draft.id, draft.batchNumber)}
+                                                        disabled={deletingDraftId === draft.id}
+                                                        className="h-8 w-8 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 shrink-0"
+                                                        title="Delete draft"
+                                                    >
+                                                        {deletingDraftId === draft.id ? (
+                                                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                        ) : (
+                                                            <Trash2 className="w-3.5 h-3.5" />
+                                                        )}
+                                                    </Button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            )}
 
 
             {/* ================================================================ */}
@@ -1343,6 +1891,20 @@ export default function PaymentsPage() {
                                     </div>
                                 </div>
                             )}
+
+                            <div className="space-y-2">
+                                <label className="text-[10px] font-bold uppercase tracking-[0.1em] text-slate-400 flex items-center gap-1.5">
+                                    <FileText className="w-3 h-3" />
+                                    Batch Notes / Reference (Optional)
+                                </label>
+                                <Input
+                                    type="text"
+                                    placeholder="e.g. Monthly Vendor Payouts — Week 2"
+                                    className="bg-slate-50/80 border-slate-200 h-11 text-xs font-medium rounded-xl hover:border-[#6F8A9D]/40 transition-colors"
+                                    value={batchNotes}
+                                    onChange={(e) => setBatchNotes(e.target.value)}
+                                />
+                            </div>
 
                             <Button
                                 variant="secondary"
@@ -2336,13 +2898,13 @@ export default function PaymentsPage() {
                             </div>
 
                             {/* Right side — Actions */}
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0 flex-wrap justify-end">
                                 <div className="flex items-center justify-between sm:justify-start gap-2">
                                     <Button
                                         variant="ghost"
                                         className="grow-0 sm:grow text-red-400 hover:text-red-500 hover:bg-red-50 font-black text-[10px] uppercase tracking-[0.15em] rounded-xl h-12 lg:h-14 px-4"
                                         onClick={() => {
-                                            if (confirm('Clear all pending payments?')) {
+                                            if (confirm('Clear all rows from the current payment queue?')) {
                                                 setPendingPayments([]);
                                                 toast.success('All payments cleared');
                                             }
@@ -2364,9 +2926,25 @@ export default function PaymentsPage() {
                                 </div>
 
                                 <Button
+                                    type="button"
+                                    size="lg"
+                                    variant="outline"
+                                    onClick={handleSaveDraft}
+                                    disabled={savingDraft || submittingBatch || pendingPayments.length === 0}
+                                    className="border-2 border-[#B18E63]/50 text-[#976E44] hover:bg-[#B18E63]/10 hover:border-[#B18E63] transition-all rounded-2xl h-12 lg:h-14 px-6 font-black uppercase tracking-[0.15em] text-xs shadow-sm"
+                                >
+                                    {savingDraft ? (
+                                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                                    ) : (
+                                        <Save className="w-4 h-4 mr-2" />
+                                    )}
+                                    <span>{editingDraft ? 'Update Draft' : 'Save as Draft'}</span>
+                                </Button>
+
+                                <Button
                                     size="lg"
                                     onClick={handleSubmitForApproval}
-                                    disabled={submittingBatch || pendingPayments.length === 0}
+                                    disabled={submittingBatch || savingDraft || pendingPayments.length === 0}
                                     className={cn(
                                         'text-white shadow-xl hover:shadow-2xl hover:brightness-110 transition-all border-0 rounded-2xl hover:scale-[1.02] h-12 lg:h-14 lg:px-10 font-black uppercase tracking-[0.15em] text-xs',
                                         exportFormat === 'HDFC'
@@ -2379,7 +2957,7 @@ export default function PaymentsPage() {
                                     ) : (
                                         <Send className="w-4 h-4 mr-2 group-hover:translate-x-1 group-hover:-translate-y-1 transition-transform" />
                                     )}
-                                    <span>Submit Batch</span>
+                                    <span>{editingDraft ? 'Submit Draft' : 'Submit Batch'}</span>
                                 </Button>
                             </div>
                         </div>
@@ -2390,7 +2968,7 @@ export default function PaymentsPage() {
             {/* ================================================================ */}
             {/* MANUAL / AD-HOC BENEFICIARY MODAL */}
             {/* ================================================================ */}
-            {showManualModal && (
+            {showManualModal && typeof document !== 'undefined' && createPortal(
                 <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
                     <div
                         className="relative w-full max-w-xl bg-white rounded-3xl shadow-2xl border border-slate-100 overflow-hidden animate-in zoom-in-95 duration-200"
@@ -2615,17 +3193,18 @@ export default function PaymentsPage() {
                             </div>
                         </form>
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
 
             {/* ================================================================ */}
             {/* TXT FILE EDIT & PREVIEW MODAL */}
             {/* ================================================================ */}
-            {showTxtEditModal && (
-                <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-200">
-                    <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+            {showTxtEditModal && typeof document !== 'undefined' && createPortal(
+                <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-200">
+                    <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
                         {/* Modal Header */}
-                        <div className="bg-gradient-to-r from-[#202E38] via-[#2D3E4C] to-[#1F2C36] px-6 py-4 flex items-center justify-between text-white shrink-0">
+                        <div className="bg-gradient-to-r from-[#202E38] via-[#2D3E4C] to-[#1F2C36] px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-white shrink-0">
                             <div className="flex items-center gap-3">
                                 <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#B18E63] to-[#7A5A38] flex items-center justify-center shadow-md">
                                     <FileCode className="w-5 h-5 text-white" />
@@ -2764,7 +3343,7 @@ export default function PaymentsPage() {
                                 onChange={(e) => setTxtContent(e.target.value)}
                                 wrap={txtWrap ? "soft" : "off"}
                                 spellCheck={false}
-                                className="flex-1 w-full p-4 rounded-xl bg-slate-950 text-emerald-400 font-mono text-xs sm:text-[13px] leading-relaxed border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#B18E63] resize-none overflow-auto shadow-inner selection:bg-emerald-800 selection:text-white"
+                                className="flex-1 min-h-[240px] w-full p-4 rounded-xl bg-slate-950 text-emerald-400 font-mono text-xs sm:text-[13px] leading-relaxed border border-slate-800 focus:outline-none focus:ring-1 focus:ring-[#B18E63] resize-none overflow-auto shadow-inner selection:bg-emerald-800 selection:text-white"
                                 placeholder="Generated TXT file content will appear here..."
                             />
                         </div>
@@ -2794,8 +3373,23 @@ export default function PaymentsPage() {
                             </div>
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
         </div>
+    );
+}
+
+export default function PaymentsPage() {
+    return (
+        <Suspense
+            fallback={
+                <div className="h-full flex items-center justify-center py-20">
+                    <Loader2 className="w-7 h-7 animate-spin text-[#B18E63]" />
+                </div>
+            }
+        >
+            <PaymentsPageContent />
+        </Suspense>
     );
 }

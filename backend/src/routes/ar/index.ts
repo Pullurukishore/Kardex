@@ -248,6 +248,7 @@ router.get('/payment-batches/pending', requireFinanceApprover, paymentBatchContr
 router.get('/payment-batches/my', requireFinanceRead, paymentBatchController.getMyBatches);
 router.get('/payment-batches/:id', requireFinanceRead, paymentBatchController.getBatchById);
 router.post('/payment-batches', requireFinanceWrite, paymentBatchController.submitBatch);
+router.post('/payment-batches/:id/submit', requireFinanceWrite, paymentBatchController.submitDraftBatch);
 router.put('/payment-batches/:id', requireFinanceWrite, paymentBatchController.updatePendingBatch);
 router.delete('/payment-batches/:id', requireFinanceWrite, paymentBatchController.cancelBatch);
 router.post('/payment-batches/:id/items', requireFinanceWrite, paymentBatchController.addBatchItem);

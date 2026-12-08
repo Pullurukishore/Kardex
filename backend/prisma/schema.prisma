@@ -1476,6 +1476,7 @@ model BankAccountActivityLog {
 // ═══════════════════════════════════════════════════════════════════════════
 
 enum PaymentBatchStatus {
+  DRAFT
   PENDING
   APPROVED
   PARTIALLY_APPROVED
@@ -1500,9 +1501,11 @@ model PaymentBatch {
   approvedItems   Int?
   notes           String?             // Requester notes
   reviewNotes     String?             // Admin review notes
+  benEmailIds     String[]            @default([])
 
   requestedById   Int
   requestedAt     DateTime            @default(now())
+  updatedAt       DateTime            @default(now()) @updatedAt
   reviewedById    Int?
   reviewedAt      DateTime?
   downloadedAt    DateTime?

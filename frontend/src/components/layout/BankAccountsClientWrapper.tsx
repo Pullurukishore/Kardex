@@ -385,7 +385,7 @@ export function BankAccountsClientWrapper({ children }: BankAccountsLayoutProps)
 
       {/* Main content */}
       <div className={cn(
-        "flex flex-col h-screen overflow-hidden transition-all duration-500 ease-out relative z-10",
+        "flex flex-col h-screen overflow-hidden transition-all duration-500 ease-out relative",
         isMobile ? "ml-0" : isCollapsed ? "lg:ml-[72px]" : "lg:ml-64"
       )}>
         {/* Header */}

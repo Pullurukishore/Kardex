@@ -1395,20 +1395,38 @@ export interface PaymentBatchItem {
     nickName?: string;
 }
 
+export interface PaymentBatchItemPayload {
+    id?: string;
+    bankAccountId?: string | null;
+    isManual?: boolean;
+    vendorName: string;
+    accountNumber: string;
+    ifscCode: string;
+    bankName: string;
+    bpCode?: string;
+    emailId?: string;
+    accountType?: string;
+    amount: number;
+    transactionMode: string;
+    valueDate: string;
+}
+
 export interface PaymentBatch {
     id: string;
     batchNumber: string;
     currency: string;
     exportFormat?: string;
-    status: 'PENDING' | 'APPROVED' | 'PARTIALLY_APPROVED' | 'REJECTED';
+    status: 'DRAFT' | 'PENDING' | 'APPROVED' | 'PARTIALLY_APPROVED' | 'REJECTED';
     totalAmount: number;
     approvedAmount?: number;
     totalItems: number;
     approvedItems?: number;
     notes?: string;
     reviewNotes?: string;
+    benEmailIds?: string[];
     requestedById: number;
     requestedAt: string;
+    updatedAt?: string;
     reviewedById?: number;
     reviewedAt?: string;
     downloadedAt?: string;
@@ -1424,25 +1442,14 @@ export interface PaymentBatchStats {
     total: number;
 }
 
-// Submit a payment batch for approval
+// Submit a payment batch for approval (or save as draft when status === 'DRAFT')
 export const submitPaymentBatch = async (data: {
-    items: Array<{
-        bankAccountId?: string | null;
-        isManual?: boolean;
-        vendorName: string;
-        accountNumber: string;
-        ifscCode: string;
-        bankName: string;
-        bpCode?: string;
-        emailId?: string;
-        accountType?: string;
-        amount: number;
-        transactionMode: string;
-        valueDate: string;
-    }>;
+    items: PaymentBatchItemPayload[];
     exportFormat?: string;
     currency?: string;
     notes?: string;
+    benEmailIds?: string[];
+    status?: 'DRAFT' | 'PENDING';
 }): Promise<{ message: string; batch: PaymentBatch }> => {
     const response = await api.post('/ar/payment-batches', data);
     return response.data;
@@ -1455,9 +1462,10 @@ export const getPendingPaymentBatches = async (status?: string): Promise<Payment
     return response.data;
 };
 
-// Get user's own batches
-export const getMyPaymentBatches = async (): Promise<PaymentBatch[]> => {
-    const response = await api.get('/ar/payment-batches/my');
+// Get user's own batches (optionally filtered by status e.g. 'DRAFT')
+export const getMyPaymentBatches = async (status?: string): Promise<PaymentBatch[]> => {
+    const params = status ? `?status=${status}` : '';
+    const response = await api.get(`/ar/payment-batches/my${params}`);
     return response.data;
 };
 
@@ -1519,25 +1527,35 @@ export const deleteBatchItem = async (id: string, itemId: string): Promise<{ mes
     return response.data;
 };
 
-// Update a pending payment batch (amounts, dates, modes, notes) before approval
+// Update a draft or pending payment batch before approval
 export const updatePendingPaymentBatch = async (
     id: string,
     data: {
-        items?: Array<{
-            id: string;
-            amount?: number;
-            valueDate?: string;
-            transactionMode?: string;
-            vendorName?: string;
-            accountNumber?: string;
-            ifscCode?: string;
-            bankName?: string;
-            emailId?: string;
-        }>;
+        items?: Array<Partial<PaymentBatchItemPayload> & { id?: string }>;
+        replaceItems?: boolean;
+        exportFormat?: string;
+        currency?: string;
         notes?: string;
+        benEmailIds?: string[];
     }
 ): Promise<{ message: string; batch: PaymentBatch }> => {
     const response = await api.put(`/ar/payment-batches/${id}`, data);
+    return response.data;
+};
+
+// Submit an existing draft payment batch for approval
+export const submitDraftPaymentBatch = async (
+    id: string,
+    data?: {
+        items?: Array<Partial<PaymentBatchItemPayload> & { id?: string }>;
+        replaceItems?: boolean;
+        exportFormat?: string;
+        currency?: string;
+        notes?: string;
+        benEmailIds?: string[];
+    }
+): Promise<{ message: string; batch: PaymentBatch }> => {
+    const response = await api.post(`/ar/payment-batches/${id}/submit`, data || {});
     return response.data;
 };
 

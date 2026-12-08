@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
   getPendingPaymentBatches, getMyPaymentBatches, getPaymentBatchStats,
+  submitDraftPaymentBatch, cancelPaymentBatch,
   PaymentBatch, PaymentBatchStats, formatARCurrency, formatARDate
 } from '@/lib/ar-api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -12,22 +13,24 @@ import {
   Eye, Loader2, Package, Shield, Send, User, Filter,
   TrendingUp, Banknote, RefreshCw, ChevronRight, Calendar,
   Hash, CheckCheck, BanIcon, Activity, Search, ArrowUpDown,
-  ChevronLeft, ChevronDown, Layers
+  ChevronLeft, ChevronDown, Layers, FileText, Pencil, Trash2
 } from 'lucide-react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 
 // Pre-defined static tailwind classes for gradients and rings to ensure JIT compiler picks them up
 const STATUS_CONFIG: Record<string, { label: string; text: string; bg: string; border: string; icon: any; ring: string; gradFrom: string; gradTo: string; progressBg: string }> = {
-  PENDING:              { label: 'Pending Review',     text: 'text-[#976E44]', bg: 'bg-[#CE9F6B]/10', border: 'border-[#CE9F6B]/40', icon: Clock,        ring: 'ring-[#CE9F6B]/40', gradFrom: 'from-[#CE9F6B]', gradTo: 'to-[#CE9F6B]/60', progressBg: 'bg-[#CE9F6B]' },
-  APPROVED:             { label: 'Approved',           text: 'text-[#4F6A64]', bg: 'bg-[#82A094]/15', border: 'border-[#82A094]/50', icon: CheckCircle2, ring: 'ring-[#82A094]/40', gradFrom: 'from-[#82A094]', gradTo: 'to-[#82A094]/60', progressBg: 'bg-[#82A094]' },
-  PARTIALLY_APPROVED:   { label: 'Partially Approved', text: 'text-[#8c6033]', bg: 'bg-[#CE9F6B]/15', border: 'border-[#CE9F6B]/50', icon: AlertCircle,  ring: 'ring-[#CE9F6B]/40', gradFrom: 'from-[#CE9F6B]', gradTo: 'to-[#CE9F6B]/60', progressBg: 'bg-[#CE9F6B]' },
-  REJECTED:             { label: 'Rejected',           text: 'text-[#75242D]', bg: 'bg-[#E17F70]/10', border: 'border-[#E17F70]/40', icon: XCircle,      ring: 'ring-[#E17F70]/40', gradFrom: 'from-[#E17F70]', gradTo: 'to-[#E17F70]/60', progressBg: 'bg-[#E17F70]' },
+  DRAFT:                { label: 'Draft',              text: 'text-[#546A7A]', bg: 'bg-slate-100',    border: 'border-slate-300',    icon: FileText,     ring: 'ring-slate-300',       gradFrom: 'from-slate-400',  gradTo: 'to-slate-300',      progressBg: 'bg-slate-400' },
+  PENDING:              { label: 'Pending Review',     text: 'text-[#976E44]', bg: 'bg-[#CE9F6B]/10', border: 'border-[#CE9F6B]/40', icon: Clock,        ring: 'ring-[#CE9F6B]/40',    gradFrom: 'from-[#CE9F6B]',  gradTo: 'to-[#CE9F6B]/60',   progressBg: 'bg-[#CE9F6B]' },
+  APPROVED:             { label: 'Approved',           text: 'text-[#4F6A64]', bg: 'bg-[#82A094]/15', border: 'border-[#82A094]/50', icon: CheckCircle2, ring: 'ring-[#82A094]/40',    gradFrom: 'from-[#82A094]',  gradTo: 'to-[#82A094]/60',   progressBg: 'bg-[#82A094]' },
+  PARTIALLY_APPROVED:   { label: 'Partially Approved', text: 'text-[#8c6033]', bg: 'bg-[#CE9F6B]/15', border: 'border-[#CE9F6B]/50', icon: AlertCircle,  ring: 'ring-[#CE9F6B]/40',    gradFrom: 'from-[#CE9F6B]',  gradTo: 'to-[#CE9F6B]/60',   progressBg: 'bg-[#CE9F6B]' },
+  REJECTED:             { label: 'Rejected',           text: 'text-[#75242D]', bg: 'bg-[#E17F70]/10', border: 'border-[#E17F70]/40', icon: XCircle,      ring: 'ring-[#E17F70]/40',    gradFrom: 'from-[#E17F70]',  gradTo: 'to-[#E17F70]/60',   progressBg: 'bg-[#E17F70]' },
 };
 
-const ALL_STATUSES = ['ALL', 'PENDING', 'APPROVED', 'PARTIALLY_APPROVED', 'REJECTED'] as const;
+const ALL_STATUSES = ['ALL', 'DRAFT', 'PENDING', 'APPROVED', 'PARTIALLY_APPROVED', 'REJECTED'] as const;
 
 type SortKey = 'date' | 'amount' | 'items' | 'status';
 type SortDir = 'asc' | 'desc';
@@ -35,11 +38,15 @@ type SortDir = 'asc' | 'desc';
 const ITEMS_PER_PAGE = 15;
 
 export default function PaymentBatchesPage() {
+  const router = useRouter();
   const { user } = useAuth();
   const isAdmin = user?.financeRole === FinanceRole.FINANCE_ADMIN ||
                   user?.financeRole === FinanceRole.FINANCE_APPROVER;
+  const canCreateDraft = user?.financeRole === FinanceRole.FINANCE_ADMIN ||
+                         user?.financeRole === FinanceRole.FINANCE_USER;
 
   const [batches, setBatches] = useState<PaymentBatch[]>([]);
+  const [myDrafts, setMyDrafts] = useState<PaymentBatch[]>([]);
   const [stats, setStats] = useState<PaymentBatchStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -48,21 +55,26 @@ export default function PaymentBatchesPage() {
   const [sortKey, setSortKey] = useState<SortKey>('date');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
   const [currentPage, setCurrentPage] = useState(1);
+  const [submittingDraftId, setSubmittingDraftId] = useState<string | null>(null);
+  const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
 
   const fetchData = async (silent = false) => {
     if (!silent) setLoading(true);
     else setRefreshing(true);
     try {
       if (isAdmin) {
-        const [batchData, statsData] = await Promise.all([
+        const [batchData, statsData, draftData] = await Promise.all([
           getPendingPaymentBatches('ALL'),
-          getPaymentBatchStats()
+          getPaymentBatchStats(),
+          canCreateDraft ? getMyPaymentBatches('DRAFT') : Promise.resolve([]),
         ]);
         setBatches(batchData);
         setStats(statsData);
+        setMyDrafts(draftData);
       } else {
         const batchData = await getMyPaymentBatches();
         setBatches(batchData);
+        setMyDrafts(batchData.filter(b => b.status === 'DRAFT'));
       }
     } catch {
       toast.error('Failed to load payment batches');
@@ -72,11 +84,46 @@ export default function PaymentBatchesPage() {
     }
   };
 
-  useEffect(() => { fetchData(); }, [isAdmin]);
+  useEffect(() => { fetchData(); }, [isAdmin, canCreateDraft]);
+
+  const handleSubmitDraft = async (e: React.MouseEvent, draft: PaymentBatch) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setSubmittingDraftId(draft.id);
+    try {
+      const result = await submitDraftPaymentBatch(draft.id);
+      toast.success(`Batch ${result.batch.batchNumber} submitted for approval!`);
+      await fetchData(true);
+    } catch (error: any) {
+      const msg = error?.response?.data?.error || 'Failed to submit draft';
+      toast.error(msg);
+      if (error?.response?.status === 400) {
+        router.push(`/finance/bank-accounts/payments?draftId=${draft.id}`);
+      }
+    } finally {
+      setSubmittingDraftId(null);
+    }
+  };
+
+  const handleDeleteDraft = async (e: React.MouseEvent, draft: PaymentBatch) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (!confirm(`Delete draft ${draft.batchNumber}? This cannot be undone.`)) return;
+    setDeletingDraftId(draft.id);
+    try {
+      await cancelPaymentBatch(draft.id);
+      toast.success(`Draft ${draft.batchNumber} deleted`);
+      await fetchData(true);
+    } catch (error: any) {
+      toast.error(error?.response?.data?.error || 'Failed to delete draft');
+    } finally {
+      setDeletingDraftId(null);
+    }
+  };
 
   const filteredBatches = useMemo(() => {
-    let result = batches;
-    if (statusFilter !== 'ALL') {
+    let result = isAdmin && statusFilter === 'DRAFT' ? myDrafts : batches;
+    if (statusFilter !== 'ALL' && !(isAdmin && statusFilter === 'DRAFT')) {
       result = result.filter(b => b.status === statusFilter);
     }
     if (searchQuery.trim()) {
@@ -89,7 +136,7 @@ export default function PaymentBatchesPage() {
       );
     }
     return result;
-  }, [batches, statusFilter, searchQuery]);
+  }, [batches, myDrafts, isAdmin, statusFilter, searchQuery]);
 
   const sortedBatches = useMemo(() => {
     const sorted = [...filteredBatches];
@@ -209,7 +256,7 @@ export default function PaymentBatchesPage() {
               <RefreshCw className={cn('w-4 h-4 mr-2', refreshing && 'animate-spin')} />
               Refresh Data
             </Button>
-            {!isAdmin && (
+            {canCreateDraft && (
               <Link href="/finance/bank-accounts/payments" className="flex-1 sm:flex-none">
                 <Button className="w-full bg-gradient-to-r from-[#CE9F6B] to-[#976E44] text-white rounded-xl shadow-lg hover:shadow-[#CE9F6B]/30 hover:shadow-xl font-bold h-11 px-6 transition-all transform hover:-translate-y-0.5 border-0">
                   <Send className="w-4 h-4 mr-2" /> New Request
@@ -329,7 +376,7 @@ export default function PaymentBatchesPage() {
                 <Filter className="w-3.5 h-3.5 text-[#AEBFC3]" />
                 <span className="text-[10px] font-bold text-[#AEBFC3] uppercase tracking-wider hidden sm:inline">Status</span>
               </div>
-              {(!isAdmin ? ALL_STATUSES : ['ALL', 'PENDING', 'APPROVED', 'PARTIALLY_APPROVED', 'REJECTED'] as const).map(s => {
+              {(canCreateDraft ? ALL_STATUSES : (['ALL', 'PENDING', 'APPROVED', 'PARTIALLY_APPROVED', 'REJECTED'] as const)).map(s => {
                 const isActive = statusFilter === s;
                 const cfg = STATUS_CONFIG[s];
                 return (
@@ -345,7 +392,7 @@ export default function PaymentBatchesPage() {
                         : 'bg-white text-[#92A2A5] border-[#AEBFC3]/30 hover:border-[#546A7A]/30 hover:bg-[#F8FAFA] hover:text-[#546A7A]'
                     )}
                   >
-                    {s === 'ALL' ? 'All' : cfg?.label}
+                    {s === 'ALL' ? 'All' : s === 'DRAFT' ? `Drafts (${myDrafts.length})` : cfg?.label}
                   </button>
                 );
               })}
@@ -449,7 +496,8 @@ export default function PaymentBatchesPage() {
                     const approvalPct = batch.totalItems > 0 && batch.approvedItems != null
                       ? Math.round((batch.approvedItems / batch.totalItems) * 100)
                       : 0;
-                    const isReviewed = batch.status !== 'PENDING';
+                    const isReviewed = !['PENDING', 'DRAFT'].includes(batch.status);
+                    const isDraftRow = batch.status === 'DRAFT';
                     const approvedAmt = Number(batch.approvedAmount || 0);
                     const rejectedAmt = Number(batch.totalAmount) - approvedAmt;
 
@@ -532,7 +580,14 @@ export default function PaymentBatchesPage() {
                               </span>
                             </div>
                             
-                            {isReviewed ? (
+                            {isDraftRow ? (
+                              <div className="space-y-1.5">
+                                <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden w-full border border-slate-200">
+                                  <div className="h-full bg-slate-300/80 rounded-full" style={{ width: '35%' }} />
+                                </div>
+                                <p className="text-[10px] font-semibold text-slate-400">Saved draft · Not submitted</p>
+                              </div>
+                            ) : isReviewed ? (
                               <div>
                                 <div className="h-2.5 bg-[#E8EEEE] rounded-full overflow-hidden flex w-full shadow-inner border border-[#AEBFC3]/20">
                                   <div
@@ -610,13 +665,56 @@ export default function PaymentBatchesPage() {
 
                         {/* 6. Action */}
                         <td className="px-6 py-5 align-middle text-center pe-6">
-                          <Button 
-                            size="icon" 
-                            variant="ghost" 
-                            className="h-10 w-10 rounded-xl text-[#AEBFC3] group-hover:bg-[#546A7A] group-hover:text-white group-hover:shadow-lg group-hover:shadow-[#546A7A]/30 transition-all duration-300"
-                          >
-                            <ChevronRight className="w-5 h-5" />
-                          </Button>
+                          {isDraftRow ? (
+                            <div className="flex items-center justify-end gap-1.5" onClick={e => e.stopPropagation()}>
+                              <Link href={`/finance/bank-accounts/payments?draftId=${batch.id}`}>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 px-2.5 rounded-lg text-[11px] font-bold border-[#CE9F6B]/40 text-[#976E44] hover:bg-[#CE9F6B]/10"
+                                  title="Edit draft in Bulk Payments"
+                                >
+                                  <Pencil className="w-3 h-3 mr-1" />
+                                  Edit
+                                </Button>
+                              </Link>
+                              <Button
+                                size="sm"
+                                onClick={e => handleSubmitDraft(e, batch)}
+                                disabled={submittingDraftId === batch.id}
+                                className="h-8 px-2.5 rounded-lg text-[11px] font-bold bg-[#4F6A64] hover:bg-[#3D524D] text-white"
+                                title="Submit draft for approval"
+                              >
+                                {submittingDraftId === batch.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Send className="w-3 h-3" />
+                                )}
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                onClick={e => handleDeleteDraft(e, batch)}
+                                disabled={deletingDraftId === batch.id}
+                                className="h-8 w-8 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50"
+                                title="Delete draft"
+                              >
+                                {deletingDraftId === batch.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-10 w-10 rounded-xl text-[#AEBFC3] group-hover:bg-[#546A7A] group-hover:text-white group-hover:shadow-lg group-hover:shadow-[#546A7A]/30 transition-all duration-300"
+                            >
+                              <ChevronRight className="w-5 h-5" />
+                            </Button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -633,7 +731,8 @@ export default function PaymentBatchesPage() {
                 const approvalPct = batch.totalItems > 0 && batch.approvedItems != null
                   ? Math.round((batch.approvedItems / batch.totalItems) * 100)
                   : 0;
-                const isReviewed = batch.status !== 'PENDING';
+                const isReviewed = !['PENDING', 'DRAFT'].includes(batch.status);
+                const isDraftRow = batch.status === 'DRAFT';
 
                 return (
                   <Link
@@ -682,7 +781,7 @@ export default function PaymentBatchesPage() {
                       <div className="flex items-center gap-3">
                         <div className="flex items-center gap-1.5 text-[10px] font-semibold text-[#6F8A9D]">
                           <User className="w-3 h-3" />
-                          {isAdmin ? (batch.requestedBy?.name || '—') : 'You'}
+                          {isDraftRow ? 'You' : isAdmin ? (batch.requestedBy?.name || '—') : 'You'}
                         </div>
                         <span className="w-0.5 h-0.5 rounded-full bg-[#AEBFC3]" />
                         <span className="text-[10px] font-bold text-[#6F8A9D]">{batch.totalItems} items</span>
@@ -700,6 +799,33 @@ export default function PaymentBatchesPage() {
                             <div className="h-full bg-gradient-to-r from-[#E17F70] to-[#75242D]" style={{ width: `${100 - approvalPct}%` }} />
                           )}
                         </div>
+                      </div>
+                    )}
+
+                    {/* Draft Quick Actions (Mobile) */}
+                    {isDraftRow && (
+                      <div className="mt-3 pt-2.5 border-t border-[#AEBFC3]/15 flex items-center gap-2" onClick={e => e.stopPropagation()}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            router.push(`/finance/bank-accounts/payments?draftId=${batch.id}`);
+                          }}
+                          className="flex-1 h-8 rounded-lg text-[11px] font-bold border-[#CE9F6B]/40 text-[#976E44]"
+                        >
+                          <Pencil className="w-3 h-3 mr-1" /> Edit Draft
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={e => handleSubmitDraft(e, batch)}
+                          disabled={submittingDraftId === batch.id}
+                          className="flex-1 h-8 rounded-lg text-[11px] font-bold bg-[#4F6A64] text-white"
+                        >
+                          {submittingDraftId === batch.id ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Send className="w-3 h-3 mr-1" />}
+                          Submit
+                        </Button>
                       </div>
                     )}
 

@@ -7,7 +7,8 @@ import { FinanceRole } from '@/types/user.types';
 import {
   getPaymentBatchById, reviewPaymentBatch, downloadPaymentBatch,
   resubmitRejectedItems, deleteBatchItem, updatePendingPaymentBatch,
-  cancelPaymentBatch, addPaymentBatchItem, PaymentBatch, formatARCurrency, formatARDate
+  cancelPaymentBatch, addPaymentBatchItem, submitDraftPaymentBatch,
+  PaymentBatch, formatARCurrency, formatARDate
 } from '@/lib/ar-api';
 import {
   downloadICICICMS, downloadStandardPayment, downloadICICICMS_CSV, downloadICICICMS_TXT,
@@ -19,7 +20,7 @@ import {
   FileSpreadsheet, FileText, FileCode, Package, Building2,
   CreditCard, ChevronDown, TrendingUp, Search,
   CheckCheck, BanIcon, Info, Eye, RefreshCcw, Trash2,
-  Plus, Save, RotateCcw, Sparkles, X
+  Plus, Save, RotateCcw, Sparkles, X, Pencil
 } from 'lucide-react';
 import Link from 'next/link';
 import { cn } from '@/lib/utils';
@@ -27,6 +28,7 @@ import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 
 const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string; border: string; icon: any }> = {
+  DRAFT:                { label: 'Draft',                color: 'text-[#546A7A]',  bg: 'bg-slate-100',    border: 'border-slate-300',    icon: FileText },
   PENDING:              { label: 'Pending Review',       color: 'text-[#976E44]',  bg: 'bg-[#CE9F6B]/10', border: 'border-[#CE9F6B]/40', icon: Clock },
   APPROVED:             { label: 'Approved',             color: 'text-[#4F6A64]',  bg: 'bg-[#82A094]/15', border: 'border-[#82A094]/50', icon: CheckCircle2 },
   PARTIALLY_APPROVED:   { label: 'Partially Approved',   color: 'text-[#976E44]',  bg: 'bg-[#CE9F6B]/15', border: 'border-[#CE9F6B]/50', icon: AlertCircle },
@@ -224,16 +226,44 @@ export default function BatchDetailPage() {
     );
   }
 
+  const isDraft = batch.status === 'DRAFT';
   const isPending = batch.status === 'PENDING';
   const isPartiallyApproved = batch.status === 'PARTIALLY_APPROVED';
   const isReviewed = ['APPROVED', 'REJECTED', 'PARTIALLY_APPROVED'].includes(batch.status);
   const canDownload = batch.status === 'APPROVED';
   const isFinanceUser = user?.financeRole === FinanceRole.FINANCE_USER;
   const isRequester = user?.id === batch.requestedById;
-  // Editing before approval is strictly for Finance User (requester), NOT for Admin/Approver
+  // Drafts can be edited/submitted only by their creator; Pending edits are strictly for Finance User
+  const canEditDraft = isDraft && isRequester;
   const canEditPending = isPending && isFinanceUser && (isRequester || !isApprover);
+  const canEditBeforeApproval = canEditDraft || canEditPending;
   const canResubmit = ['PARTIALLY_APPROVED', 'REJECTED'].includes(batch.status) && isRequester && isFinanceUser;
-  const canEditBatch = canEditPending || canResubmit;
+  const canEditBatch = canEditBeforeApproval || canResubmit;
+
+  const handleSubmitDraft = async () => {
+    if (!batch) return;
+    setSubmitting(true);
+    try {
+      const itemsToUpdate = Object.entries(edits).map(([id, data]) => ({
+        id,
+        ...data
+      }));
+      const result = await submitDraftPaymentBatch(
+        batchId,
+        itemsToUpdate.length > 0 ? { items: itemsToUpdate } : undefined
+      );
+      toast.success(`Batch ${result.batch.batchNumber} submitted for approval!`);
+      setBatch(result.batch);
+      setEdits({});
+      const init: Record<string, 'APPROVED' | 'REJECTED' | 'PENDING'> = {};
+      result.batch.items.forEach(item => { init[item.id] = item.status as 'APPROVED' | 'REJECTED' | 'PENDING'; });
+      setDecisions(init);
+    } catch (error: any) {
+      toast.error(error?.response?.data?.error || 'Failed to submit draft');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const handleResubmit = async () => {
     if (!batch) return;
@@ -312,9 +342,9 @@ export default function BatchDetailPage() {
       toast.error('Bank Name is required');
       return;
     }
-    const numAmount = parseFloat(newItem.amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      toast.error('Please enter a valid amount greater than zero');
+    const numAmount = newItem.amount ? parseFloat(newItem.amount) : 0;
+    if (isNaN(numAmount) || numAmount < 0 || (!isDraft && numAmount <= 0)) {
+      toast.error(isDraft ? 'Amount cannot be negative' : 'Please enter a valid amount greater than zero');
       return;
     }
 
@@ -394,7 +424,9 @@ export default function BatchDetailPage() {
     : (batch.approvedItems || 0);
   const rejectedCount = isPending
     ? Object.values(decisions).filter(s => s === 'REJECTED').length
-    : (batch.totalItems - (batch.approvedItems || 0));
+    : isDraft
+      ? 0
+      : (batch.totalItems - (batch.approvedItems || 0));
   const approvedTotal = isPending
     ? batch.items.filter(i => decisions[i.id] === 'APPROVED').reduce((sum, i) => sum + Number(i.amount), 0)
     : Number(batch.approvedAmount || 0);
@@ -486,9 +518,34 @@ export default function BatchDetailPage() {
               </div>
             </div>
 
-            {/* Pending Batch Actions: Add Payee, Cancel Batch */}
-            {canEditPending && (
+            {/* Draft / Pending Batch Actions: Edit in Bulk Payments, Add Payee, Submit, Cancel/Delete */}
+            {canEditBeforeApproval && (
               <div className="flex items-center gap-2 shrink-0 w-full lg:w-auto justify-end flex-wrap">
+                {canEditDraft && (
+                  <>
+                    <Link href={`/finance/bank-accounts/payments?draftId=${batch.id}`}>
+                      <Button
+                        variant="outline"
+                        className="bg-white/80 hover:bg-[#B18E63]/10 text-[#976E44] border-[#B18E63]/50 rounded-xl font-bold text-xs h-11 px-4 shadow-sm"
+                      >
+                        <Pencil className="w-4 h-4 mr-1.5 text-[#976E44]" />
+                        Edit in Bulk Payments
+                      </Button>
+                    </Link>
+                    <Button
+                      onClick={handleSubmitDraft}
+                      disabled={submitting}
+                      className="bg-gradient-to-r from-[#4F6A64] to-[#82A094] hover:brightness-105 text-white rounded-xl font-bold text-xs h-11 px-5 shadow-md"
+                    >
+                      {submitting ? (
+                        <Loader2 className="w-4 h-4 mr-1.5 animate-spin" />
+                      ) : (
+                        <Send className="w-4 h-4 mr-1.5" />
+                      )}
+                      Submit for Approval
+                    </Button>
+                  </>
+                )}
                 <Button
                   variant="outline"
                   onClick={() => setShowAddItemModal(true)}
@@ -508,7 +565,7 @@ export default function BatchDetailPage() {
                   ) : (
                     <Trash2 className="w-4 h-4 mr-1.5 text-red-500" />
                   )}
-                  Cancel Batch
+                  {isDraft ? 'Delete Draft' : 'Cancel Batch'}
                 </Button>
               </div>
             )}
@@ -693,8 +750,45 @@ export default function BatchDetailPage() {
           )}
         </div>
 
-        {/* ── Unsaved Pending Edits Banner ──────────────────────────────── */}
-        {canEditPending && Object.keys(edits).length > 0 && (
+        {/* ── Draft Banner ──────────────────────────────────────────── */}
+        {canEditDraft && (
+          <div className="bg-gradient-to-r from-[#546A7A]/10 via-[#CE9F6B]/10 to-white border border-[#CE9F6B]/40 rounded-2xl p-5 shadow-sm relative overflow-hidden">
+            <div className="absolute left-0 top-0 bottom-0 w-1.5 bg-gradient-to-b from-[#CE9F6B] to-[#546A7A]" />
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ml-2">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#CE9F6B]/15 flex items-center justify-center shrink-0">
+                  <FileText className="w-5 h-5 text-[#976E44]" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-[#546A7A] text-sm">Draft Payment Batch</h3>
+                  <p className="text-xs text-[#5D6E73] mt-0.5">
+                    This draft has not been sent to approvers yet. Edit amounts/dates below or open in Bulk Payments to add vendors, change export format, and submit.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Link href={`/finance/bank-accounts/payments?draftId=${batch.id}`}>
+                  <Button variant="outline" className="rounded-xl border-[#B18E63]/50 text-[#976E44] hover:bg-[#B18E63]/10 font-bold text-xs">
+                    <Pencil className="w-3.5 h-3.5 mr-1.5" /> Edit in Bulk Payments
+                  </Button>
+                </Link>
+                <Button
+                  onClick={handleSubmitDraft}
+                  disabled={submitting}
+                  className="bg-gradient-to-r from-[#4F6A64] to-[#82A094] text-white rounded-xl shadow-md font-bold text-xs px-5"
+                >
+                  {submitting
+                    ? <><Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> Submitting…</>
+                    : <><Send className="w-3.5 h-3.5 mr-1.5" /> Submit for Approval</>
+                  }
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── Unsaved Draft / Pending Edits Banner ──────────────────────────────── */}
+        {canEditBeforeApproval && Object.keys(edits).length > 0 && (
           <div className="sticky top-4 z-40 bg-gradient-to-r from-[#B18E63] via-[#CE9F6B] to-[#976E44] text-white rounded-2xl p-4 sm:p-5 shadow-2xl border border-white/25 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 animate-in slide-in-from-top-3 duration-300">
             <div className="flex items-center gap-3.5">
               <div className="w-10 h-10 rounded-xl bg-white/20 backdrop-blur-sm flex items-center justify-center shrink-0 shadow-inner">
@@ -708,7 +802,9 @@ export default function BatchDetailPage() {
                   </span>
                 </h3>
                 <p className="text-xs text-white/80 mt-0.5">
-                  You have modified item details in this pending batch. Save changes to update the amounts and dates before approval.
+                  {isDraft
+                    ? 'Save changes to your draft or submit directly for approval.'
+                    : 'You have modified item details in this pending batch. Save changes to update the amounts and dates before approval.'}
                 </p>
               </div>
             </div>
@@ -731,7 +827,7 @@ export default function BatchDetailPage() {
                 {savingEdits ? (
                   <><Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> Saving…</>
                 ) : (
-                  <><Save className="w-3.5 h-3.5 mr-1.5" /> Save Changes</>
+                  <><Save className="w-3.5 h-3.5 mr-1.5" /> {isDraft ? 'Save Draft' : 'Save Changes'}</>
                 )}
               </Button>
             </div>
@@ -1596,7 +1692,7 @@ export default function BatchDetailPage() {
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-white">Add Payee to Batch</h3>
-                  <p className="text-[11px] text-white/80 font-medium">Add another payment item to pending batch {batch.batchNumber}</p>
+                  <p className="text-[11px] text-white/80 font-medium">Add another payment item to {isDraft ? 'draft' : 'pending'} batch {batch.batchNumber}</p>
                 </div>
               </div>
               <button

@@ -9,79 +9,193 @@ import { Decimal } from '@prisma/client/runtime/library';
 // FINANCE_ADMIN approves/rejects individual items
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Generate next batch number: PB-YYYY-NNN
-const generateBatchNumber = async (): Promise<string> => {
-    const year = new Date().getFullYear();
-    const prefix = `PB-${year}-`;
-
-    const lastBatch = await prisma.paymentBatch.findFirst({
+// Generate next batch/draft number: PB-YYYY-NNN or DRAFT-YYYY-NNN
+const generateNumberWithPrefix = async (prefix: string): Promise<string> => {
+    const existing = await prisma.paymentBatch.findMany({
         where: { batchNumber: { startsWith: prefix } },
-        orderBy: { batchNumber: 'desc' },
         select: { batchNumber: true }
     });
 
     let nextNum = 1;
-    if (lastBatch) {
-        const lastNum = parseInt(lastBatch.batchNumber.replace(prefix, ''), 10);
-        if (!isNaN(lastNum)) nextNum = lastNum + 1;
+    for (const row of existing) {
+        const parsed = parseInt(row.batchNumber.replace(prefix, ''), 10);
+        if (!isNaN(parsed) && parsed >= nextNum) {
+            nextNum = parsed + 1;
+        }
     }
 
     return `${prefix}${String(nextNum).padStart(3, '0')}`;
 };
 
+const generateBatchNumber = async (): Promise<string> => {
+    const year = new Date().getFullYear();
+    return generateNumberWithPrefix(`PB-${year}-`);
+};
+
+const generateDraftNumber = async (): Promise<string> => {
+    const year = new Date().getFullYear();
+    return generateNumberWithPrefix(`DRAFT-${year}-`);
+};
+
+const validateBatchItems = (items: any[], allowZeroAmount: boolean): string | null => {
+    if (!items || !Array.isArray(items) || items.length === 0) {
+        return 'At least one payment item is required';
+    }
+
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item.vendorName || !item.accountNumber || !item.ifscCode || !item.bankName) {
+            return `Item ${i + 1}: Missing required fields (vendorName, accountNumber, ifscCode, bankName)`;
+        }
+        const parsedAmount = item.amount !== undefined && item.amount !== null && item.amount !== ''
+            ? parseFloat(item.amount)
+            : 0;
+        if (isNaN(parsedAmount) || parsedAmount < 0 || (!allowZeroAmount && parsedAmount <= 0)) {
+            return allowZeroAmount
+                ? `Item ${i + 1}: Amount cannot be negative`
+                : `Item ${i + 1}: Invalid amount`;
+        }
+        if (!item.transactionMode) {
+            return `Item ${i + 1}: Transaction mode is required`;
+        }
+    }
+
+    return null;
+};
+
+const mergeBenEmails = (
+    emailId: string | null | undefined,
+    benEmailIds: string[] = [],
+    exportFormat?: string | null
+): string | null => {
+    const rawParts = (emailId || '')
+        .split(';')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    if (exportFormat === 'HDFC' && benEmailIds.length > 0) {
+        const merged = Array.from(new Set([...rawParts, ...benEmailIds.map(s => s.trim()).filter(Boolean)]));
+        return merged.join(';').substring(0, 100) || null;
+    }
+
+    return rawParts.join(';').substring(0, 100) || null;
+};
+
+const buildItemCreateData = (
+    item: any,
+    benEmailIds: string[] = [],
+    exportFormat?: string | null,
+    isDraft: boolean = false
+) => {
+    const parsedAmount = item.amount !== undefined && item.amount !== null && item.amount !== ''
+        ? parseFloat(item.amount)
+        : 0;
+
+    return {
+        bankAccountId: item.bankAccountId || null,
+        isManual: item.isManual === true || !item.bankAccountId,
+        vendorName: item.vendorName,
+        accountNumber: item.accountNumber,
+        ifscCode: item.ifscCode,
+        bankName: item.bankName,
+        bpCode: item.bpCode || null,
+        emailId: isDraft
+            ? (item.emailId?.trim() || null)
+            : mergeBenEmails(item.emailId, benEmailIds, exportFormat),
+        accountType: item.accountType || null,
+        amount: new Decimal(isNaN(parsedAmount) ? 0 : parsedAmount),
+        transactionMode: item.transactionMode,
+        valueDate: new Date(item.valueDate || new Date()),
+        status: 'PENDING' as const,
+    };
+};
+
+const notifyApproversOfBatch = (batch: any, actionText: string) => {
+    prisma.user.findMany({
+        where: {
+            financeRole: { in: ['FINANCE_ADMIN', 'FINANCE_APPROVER'] },
+            isActive: true
+        },
+        select: { email: true, name: true }
+    }).then(async (approvers) => {
+        const items = batch.items || [];
+        const totalAmount = Number(batch.totalAmount || 0);
+        for (const approver of approvers) {
+            await sendEmail({
+                to: approver.email,
+                subject: `Kardex: Batch ${batch.batchNumber} ${actionText}`,
+                template: 'payment-batch-submitted',
+                context: {
+                    approverName: approver.name || 'Admin',
+                    batchNumber: batch.batchNumber,
+                    totalItems: items.length,
+                    totalAmount: totalAmount.toFixed(2),
+                    currency: batch.currency || 'INR',
+                    submittedBy: batch.requestedBy?.name || 'Unknown',
+                    submittedByEmail: batch.requestedBy?.email || '',
+                    submittedAt: new Date().toLocaleString('en-IN'),
+                    actionUrl: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/finance/bank-accounts/payment-batches/${batch.id}`,
+                    items: items.slice(0, 10).map((item: any) => ({
+                        vendorName: item.vendorName,
+                        amount: parseFloat(item.amount.toString()).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
+                        bankName: item.bankName,
+                        accountNumber: item.accountNumber,
+                        ifscCode: item.ifscCode,
+                        bpCode: item.bpCode,
+                        transactionMode: item.transactionMode
+                    })),
+                    hasMoreItems: items.length > 10,
+                    currentYear: new Date().getFullYear()
+                }
+            });
+        }
+    }).catch((emailError: any) => {
+        console.error('[Email] Failed to send payment batch notification:', emailError);
+    });
+};
+
 // ───────────────────────────────────────────────────────────────────────────
-// POST /payment-batches — Submit a payment batch (FINANCE_USER+)
+// POST /payment-batches — Submit or save a draft payment batch (FINANCE_USER+)
 // ───────────────────────────────────────────────────────────────────────────
 export const submitBatch = async (req: Request, res: Response) => {
     try {
-        const { items, exportFormat, currency, notes } = req.body;
+        const { items, exportFormat, currency, notes, benEmailIds, status } = req.body;
         const userId = (req as any).user?.id || 1;
+        const isDraft = status === 'DRAFT';
 
-        if (!items || !Array.isArray(items) || items.length === 0) {
-            return res.status(400).json({ error: 'At least one payment item is required' });
+        if (status && !['DRAFT', 'PENDING'].includes(status)) {
+            return res.status(400).json({ error: 'Invalid status. Must be DRAFT or PENDING' });
         }
 
-        // Validate each item
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            if (!item.vendorName || !item.accountNumber || !item.ifscCode || !item.bankName) {
-                return res.status(400).json({ error: `Item ${i + 1}: Missing required fields (vendorName, accountNumber, ifscCode, bankName)` });
-            }
-            if (!item.amount || parseFloat(item.amount) <= 0) {
-                return res.status(400).json({ error: `Item ${i + 1}: Invalid amount` });
-            }
-            if (!item.transactionMode) {
-                return res.status(400).json({ error: `Item ${i + 1}: Transaction mode is required` });
-            }
+        const validationError = validateBatchItems(items, isDraft);
+        if (validationError) {
+            return res.status(400).json({ error: validationError });
         }
 
-        const batchNumber = await generateBatchNumber();
-        const totalAmount = items.reduce((sum: number, item: any) => sum + parseFloat(item.amount), 0);
+        const normalizedBenEmails = Array.isArray(benEmailIds)
+            ? benEmailIds.map((e: any) => String(e).trim()).filter(Boolean)
+            : [];
+        const batchNumber = isDraft ? await generateDraftNumber() : await generateBatchNumber();
+        const totalAmount = items.reduce(
+            (sum: number, item: any) => sum + (item.amount ? parseFloat(item.amount) : 0),
+            0
+        );
 
         const batch = await prisma.paymentBatch.create({
             data: {
                 batchNumber,
                 currency: currency || 'INR',
                 exportFormat: exportFormat || null,
+                status: isDraft ? 'DRAFT' : 'PENDING',
                 totalAmount: new Decimal(totalAmount),
                 totalItems: items.length,
                 notes: notes || null,
+                benEmailIds: normalizedBenEmails,
                 requestedById: userId,
                 items: {
-                    create: items.map((item: any) => ({
-                        bankAccountId: item.bankAccountId || null,
-                        isManual: item.isManual === true || !item.bankAccountId,
-                        vendorName: item.vendorName,
-                        accountNumber: item.accountNumber,
-                        ifscCode: item.ifscCode,
-                        bankName: item.bankName,
-                        bpCode: item.bpCode || null,
-                        emailId: item.emailId || null,
-                        accountType: item.accountType || null,
-                        amount: new Decimal(parseFloat(item.amount)),
-                        transactionMode: item.transactionMode,
-                        valueDate: new Date(item.valueDate || new Date()),
-                    }))
+                    create: items.map((item: any) =>
+                        buildItemCreateData(item, normalizedBenEmails, exportFormat || null, isDraft)
+                    )
                 }
             },
             include: {
@@ -91,52 +205,16 @@ export const submitBatch = async (req: Request, res: Response) => {
         });
 
         res.status(201).json({
-            message: 'Payment batch submitted for approval',
+            message: isDraft ? 'Payment batch saved as draft' : 'Payment batch submitted for approval',
             batch
         });
 
-        // ── Email: Notify FINANCE_ADMINs and FINANCE_APPROVERs (fire-and-forget) ──
-        prisma.user.findMany({
-            where: {
-                financeRole: { in: ['FINANCE_ADMIN', 'FINANCE_APPROVER'] },
-                isActive: true
-            },
-            select: { email: true, name: true }
-        }).then(async (approvers) => {
-            for (const approver of approvers) {
-                await sendEmail({
-                    to: approver.email,
-                    subject: `Kardex: Batch ${batchNumber} Submitted for Review`,
-                    template: 'payment-batch-submitted',
-                    context: {
-                        approverName: approver.name || 'Admin',
-                        batchNumber,
-                        totalItems: items.length,
-                        totalAmount: totalAmount.toFixed(2),
-                        currency: currency || 'INR',
-                        submittedBy: batch.requestedBy?.name || 'Unknown',
-                        submittedByEmail: batch.requestedBy?.email || '',
-                        submittedAt: new Date().toLocaleString('en-IN'),
-                        actionUrl: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/finance/bank-accounts/payment-batches/${batch.id}`,
-                        items: items.slice(0, 10).map(item => ({
-                            vendorName: item.vendorName,
-                            amount: parseFloat(item.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
-                            bankName: item.bankName,
-                            accountNumber: item.accountNumber,
-                            ifscCode: item.ifscCode,
-                            bpCode: item.bpCode,
-                            transactionMode: item.transactionMode
-                        })),
-                        hasMoreItems: items.length > 10,
-                        currentYear: new Date().getFullYear()
-                    }
-                });
-            }
-        }).catch((emailError: any) => {
-            console.error('[Email] Failed to send payment batch submission notification:', emailError);
-        });
+        // ── Email: Notify FINANCE_ADMINs and FINANCE_APPROVERs only on submission ──
+        if (!isDraft) {
+            notifyApproversOfBatch(batch, 'Submitted for Review');
+        }
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to submit payment batch', message: error.message });
+        res.status(500).json({ error: 'Failed to save payment batch', message: error.message });
     }
 };
 
@@ -150,9 +228,13 @@ export const getPendingBatches = async (req: Request, res: Response) => {
         const where: any = {};
         const statusFilter = Array.isArray(status) ? status[0] : status;
 
-        if (!statusFilter) {
+        if (statusFilter === 'DRAFT') {
+            return res.json([]);
+        } else if (!statusFilter) {
             where.status = 'PENDING';
-        } else if (statusFilter !== 'ALL') {
+        } else if (statusFilter === 'ALL') {
+            where.status = { not: 'DRAFT' };
+        } else {
             where.status = statusFilter;
         }
 
@@ -175,15 +257,22 @@ export const getPendingBatches = async (req: Request, res: Response) => {
 };
 
 // ───────────────────────────────────────────────────────────────────────────
-// GET /payment-batches — List user's own batches (FINANCE_USER+)
+// GET /payment-batches/my — List user's own batches including drafts
 // ───────────────────────────────────────────────────────────────────────────
 export const getMyBatches = async (req: Request, res: Response) => {
     try {
         const userId = (req as any).user?.id || 1;
+        const { status } = req.query;
+        const statusFilter = Array.isArray(status) ? status[0] : status;
+
+        const where: any = { requestedById: userId };
+        if (statusFilter && statusFilter !== 'ALL') {
+            where.status = statusFilter;
+        }
 
         const batches = await prisma.paymentBatch.findMany({
-            where: { requestedById: userId },
-            orderBy: { requestedAt: 'desc' },
+            where,
+            orderBy: { updatedAt: 'desc' },
             include: {
                 items: {
                     select: { id: true, vendorName: true, amount: true, status: true }
@@ -238,6 +327,11 @@ export const getBatchById = async (req: Request, res: Response) => {
 
         if (!batch) {
             return res.status(404).json({ error: 'Payment batch not found' });
+        }
+
+        const userId = (req as any).user?.id || 1;
+        if (batch.status === 'DRAFT' && batch.requestedById !== userId) {
+            return res.status(403).json({ error: 'Only the draft creator can view this draft' });
         }
 
         // Lookup nickNames from bank accounts for each item
@@ -556,45 +650,7 @@ export const resubmitRejectedItems = async (req: Request, res: Response) => {
         });
 
         // ── Email: Notify approvers about re-submission (fire-and-forget) ──
-        prisma.user.findMany({
-            where: {
-                financeRole: { in: ['FINANCE_ADMIN', 'FINANCE_APPROVER'] },
-                isActive: true
-            },
-            select: { email: true, name: true }
-        }).then(async (approvers) => {
-            for (const approver of approvers) {
-                await sendEmail({
-                    to: approver.email,
-                    subject: `Kardex: Batch ${result.batchNumber} Re-Submitted`,
-                    template: 'payment-batch-submitted',
-                    context: {
-                        approverName: approver.name || 'Admin',
-                        batchNumber: result.batchNumber,
-                        totalItems: result.totalItems,
-                        totalAmount: result.totalAmount.toString(),
-                        currency: result.currency,
-                        submittedBy: result.requestedBy?.name || 'Unknown',
-                        submittedByEmail: result.requestedBy?.email || '',
-                        submittedAt: new Date().toLocaleString('en-IN'),
-                        actionUrl: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/finance/bank-accounts/payment-batches/${result.id}`,
-                        items: result.items.slice(0, 10).map(item => ({
-                            vendorName: item.vendorName,
-                            amount: parseFloat(item.amount.toString()).toLocaleString('en-IN', { minimumFractionDigits: 2 }),
-                            bankName: item.bankName,
-                            accountNumber: item.accountNumber,
-                            ifscCode: item.ifscCode,
-                            bpCode: item.bpCode,
-                            transactionMode: item.transactionMode
-                        })),
-                        hasMoreItems: result.items.length > 10,
-                        currentYear: new Date().getFullYear()
-                    }
-                });
-            }
-        }).catch((emailError: any) => {
-            console.error('[Email] Failed to send re-submission notification:', emailError);
-        });
+        notifyApproversOfBatch(result, 'Re-Submitted');
     } catch (error: any) {
         res.status(500).json({ error: 'Failed to re-submit rejected items', message: error.message });
     }
@@ -617,16 +673,24 @@ export const deleteBatchItem = async (req: Request, res: Response) => {
         }
 
         const userRole = (req as any).user?.financeRole;
-        if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
-            return res.status(403).json({ error: 'Admins and approvers cannot delete items from pending batches. Please reject the item during review instead.' });
-        }
+        const isDraft = batch.status === 'DRAFT';
 
-        if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
-            return res.status(403).json({ error: 'Only the original requester or a Finance User can modify this batch' });
-        }
+        if (isDraft) {
+            if (batch.requestedById !== userId) {
+                return res.status(403).json({ error: 'Only the draft creator can modify this draft' });
+            }
+        } else {
+            if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
+                return res.status(403).json({ error: 'Admins and approvers cannot delete items from pending batches. Please reject the item during review instead.' });
+            }
 
-        if (!['PENDING', 'PARTIALLY_APPROVED', 'REJECTED'].includes(batch.status)) {
-            return res.status(400).json({ error: 'Cannot remove items from an approved batch' });
+            if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
+                return res.status(403).json({ error: 'Only the original requester or a Finance User can modify this batch' });
+            }
+
+            if (!['PENDING', 'PARTIALLY_APPROVED', 'REJECTED'].includes(batch.status)) {
+                return res.status(400).json({ error: 'Cannot remove items from an approved batch' });
+            }
         }
 
         const item = batch.items.find(i => i.id === itemId);
@@ -685,16 +749,13 @@ export const deleteBatchItem = async (req: Request, res: Response) => {
 };
 
 // ───────────────────────────────────────────────────────────────────────────
-// PUT /payment-batches/:id — Update a pending payment batch (Requester / Admin)
+// PUT /payment-batches/:id — Update a draft or pending payment batch
 // ───────────────────────────────────────────────────────────────────────────
 export const updatePendingBatch = async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
         const userId = (req as any).user?.id || 1;
         const userRole = (req as any).user?.financeRole;
-        if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
-            return res.status(403).json({ error: 'Admins and approvers cannot edit pending batches. Only Finance Users can edit before approval.' });
-        }
 
         const batch = await prisma.paymentBatch.findUnique({
             where: { id },
@@ -705,33 +766,66 @@ export const updatePendingBatch = async (req: Request, res: Response) => {
             return res.status(404).json({ error: 'Payment batch not found' });
         }
 
-        if (batch.status !== 'PENDING') {
-            return res.status(400).json({ error: 'Only pending batches can be edited directly before approval' });
+        const isDraft = batch.status === 'DRAFT';
+
+        if (isDraft) {
+            if (batch.requestedById !== userId) {
+                return res.status(403).json({ error: 'Only the draft creator can edit this draft' });
+            }
+        } else {
+            if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
+                return res.status(403).json({ error: 'Admins and approvers cannot edit pending batches. Only Finance Users can edit before approval.' });
+            }
+            if (batch.status !== 'PENDING') {
+                return res.status(400).json({ error: 'Only draft or pending batches can be edited directly before approval' });
+            }
+            if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
+                return res.status(403).json({ error: 'Only the original requester or a Finance User can edit this batch' });
+            }
         }
 
-        if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
-            return res.status(403).json({ error: 'Only the original requester or a Finance User can edit this batch' });
+        const { items: updatedItemsData, replaceItems, exportFormat, currency, notes, benEmailIds } = req.body;
+
+        if (isDraft && replaceItems === true) {
+            const validationError = validateBatchItems(updatedItemsData, true);
+            if (validationError) {
+                return res.status(400).json({ error: validationError });
+            }
         }
 
-        const { items: updatedItemsData, notes } = req.body;
+        const normalizedBenEmails = Array.isArray(benEmailIds)
+            ? benEmailIds.map((e: any) => String(e).trim()).filter(Boolean)
+            : undefined;
 
         const updatedBatch = await prisma.$transaction(async (tx) => {
-            // Update items if provided
-            if (updatedItemsData && Array.isArray(updatedItemsData)) {
+            if (isDraft && replaceItems === true) {
+                await tx.paymentBatchItem.deleteMany({ where: { batchId: id } });
+                const effectiveFormat = exportFormat !== undefined ? exportFormat : batch.exportFormat;
+                const effectiveEmails = normalizedBenEmails !== undefined ? normalizedBenEmails : (batch.benEmailIds || []);
+                await tx.paymentBatchItem.createMany({
+                    data: updatedItemsData.map((item: any) => ({
+                        batchId: id,
+                        ...buildItemCreateData(item, effectiveEmails, effectiveFormat, true)
+                    }))
+                });
+            } else if (updatedItemsData && Array.isArray(updatedItemsData)) {
                 for (const updatedItem of updatedItemsData) {
                     const existingItem = batch.items.find(i => i.id === updatedItem.id);
                     if (!existingItem) {
                         throw new Error(`Item ${updatedItem.id} does not belong to this batch`);
                     }
 
-                    if (updatedItem.amount !== undefined && parseFloat(updatedItem.amount) <= 0) {
-                        throw new Error(`Invalid amount for item ${existingItem.vendorName}`);
+                    if (updatedItem.amount !== undefined) {
+                        const parsed = parseFloat(updatedItem.amount);
+                        if (isNaN(parsed) || parsed < 0 || (!isDraft && parsed <= 0)) {
+                            throw new Error(`Invalid amount for item ${existingItem.vendorName}`);
+                        }
                     }
 
                     await tx.paymentBatchItem.update({
                         where: { id: updatedItem.id },
                         data: {
-                            amount: updatedItem.amount !== undefined ? new Decimal(updatedItem.amount) : existingItem.amount,
+                            amount: updatedItem.amount !== undefined ? new Decimal(parseFloat(updatedItem.amount) || 0) : existingItem.amount,
                             valueDate: updatedItem.valueDate ? new Date(updatedItem.valueDate) : existingItem.valueDate,
                             transactionMode: updatedItem.transactionMode || existingItem.transactionMode,
                             emailId: updatedItem.emailId !== undefined ? updatedItem.emailId : existingItem.emailId,
@@ -750,7 +844,7 @@ export const updatePendingBatch = async (req: Request, res: Response) => {
             });
 
             if (currentItems.length === 0) {
-                throw new Error('Batch cannot have 0 items. Please cancel the batch instead.');
+                throw new Error('Batch cannot have 0 items. Please delete the batch instead.');
             }
 
             const totalAmount = currentItems.reduce((sum, item) => sum.add(item.amount), new Decimal(0));
@@ -761,6 +855,9 @@ export const updatePendingBatch = async (req: Request, res: Response) => {
                     totalAmount,
                     totalItems: currentItems.length,
                     notes: notes !== undefined ? notes : batch.notes,
+                    currency: isDraft && currency ? currency : batch.currency,
+                    exportFormat: isDraft && exportFormat !== undefined ? exportFormat : batch.exportFormat,
+                    benEmailIds: isDraft && normalizedBenEmails !== undefined ? normalizedBenEmails : batch.benEmailIds,
                 },
                 include: {
                     items: { orderBy: { vendorName: 'asc' } },
@@ -771,63 +868,21 @@ export const updatePendingBatch = async (req: Request, res: Response) => {
         });
 
         res.json({
-            message: 'Payment batch updated successfully',
+            message: isDraft ? 'Draft updated successfully' : 'Payment batch updated successfully',
             batch: updatedBatch
         });
     } catch (error: any) {
-        res.status(500).json({ error: 'Failed to update payment batch', message: error.message });
+        res.status(500).json({ error: error.message || 'Failed to update payment batch', message: error.message });
     }
 };
 
 // ───────────────────────────────────────────────────────────────────────────
-// DELETE /payment-batches/:id — Cancel & delete an entire pending batch
+// POST /payment-batches/:id/submit — Submit a draft batch for approval
 // ───────────────────────────────────────────────────────────────────────────
-export const cancelBatch = async (req: Request, res: Response) => {
+export const submitDraftBatch = async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
         const userId = (req as any).user?.id || 1;
-        const userRole = (req as any).user?.financeRole;
-        if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
-            return res.status(403).json({ error: 'Admins and approvers cannot cancel pending batches. Only Finance Users can cancel their request.' });
-        }
-
-        const batch = await prisma.paymentBatch.findUnique({
-            where: { id }
-        });
-
-        if (!batch) {
-            return res.status(404).json({ error: 'Payment batch not found' });
-        }
-
-        if (batch.status !== 'PENDING') {
-            return res.status(400).json({ error: 'Only pending batches can be cancelled or recalled' });
-        }
-
-        if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
-            return res.status(403).json({ error: 'Only the original requester or a Finance User can cancel this batch' });
-        }
-
-        await prisma.paymentBatch.delete({
-            where: { id }
-        });
-
-        res.json({ message: `Batch ${batch.batchNumber} cancelled successfully` });
-    } catch (error: any) {
-        res.status(500).json({ error: 'Failed to cancel batch', message: error.message });
-    }
-};
-
-// ───────────────────────────────────────────────────────────────────────────
-// POST /payment-batches/:id/items — Add an item to an existing pending batch
-// ───────────────────────────────────────────────────────────────────────────
-export const addBatchItem = async (req: Request, res: Response) => {
-    try {
-        const { id } = req.params;
-        const userId = (req as any).user?.id || 1;
-        const userRole = (req as any).user?.financeRole;
-        if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
-            return res.status(403).json({ error: 'Admins and approvers cannot add items to pending batches. Only Finance Users can edit before approval.' });
-        }
 
         const batch = await prisma.paymentBatch.findUnique({
             where: { id },
@@ -838,12 +893,213 @@ export const addBatchItem = async (req: Request, res: Response) => {
             return res.status(404).json({ error: 'Payment batch not found' });
         }
 
-        if (batch.status !== 'PENDING') {
-            return res.status(400).json({ error: 'Items can only be added to pending batches' });
+        if (batch.status !== 'DRAFT') {
+            return res.status(400).json({ error: 'Only draft batches can be submitted' });
         }
 
-        if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
-            return res.status(403).json({ error: 'Only the original requester or a Finance User can modify this batch' });
+        if (batch.requestedById !== userId) {
+            return res.status(403).json({ error: 'Only the draft creator can submit this draft' });
+        }
+
+        const { items: incomingItems, replaceItems, exportFormat, currency, notes, benEmailIds } = req.body || {};
+        const effectiveFormat = exportFormat !== undefined ? exportFormat : batch.exportFormat;
+        const effectiveCurrency = currency || batch.currency || 'INR';
+        const effectiveNotes = notes !== undefined ? notes : batch.notes;
+        const effectiveBenEmails = Array.isArray(benEmailIds)
+            ? benEmailIds.map((e: any) => String(e).trim()).filter(Boolean)
+            : (batch.benEmailIds || []);
+
+        if (replaceItems === true) {
+            const validationError = validateBatchItems(incomingItems, false);
+            if (validationError) {
+                return res.status(400).json({ error: validationError });
+            }
+        }
+
+        const officialBatchNumber = batch.batchNumber.startsWith('DRAFT-')
+            ? await generateBatchNumber()
+            : batch.batchNumber;
+
+        const submittedBatch = await prisma.$transaction(async (tx) => {
+            if (replaceItems === true) {
+                await tx.paymentBatchItem.deleteMany({ where: { batchId: id } });
+                await tx.paymentBatchItem.createMany({
+                    data: incomingItems.map((item: any) => ({
+                        batchId: id,
+                        ...buildItemCreateData(item, effectiveBenEmails, effectiveFormat, false)
+                    }))
+                });
+            } else {
+                if (Array.isArray(incomingItems)) {
+                    for (const updatedItem of incomingItems) {
+                        const existingItem = batch.items.find(i => i.id === updatedItem.id);
+                        if (!existingItem) {
+                            throw new Error(`Item ${updatedItem.id} does not belong to this batch`);
+                        }
+
+                        const nextAmount = updatedItem.amount !== undefined ? parseFloat(updatedItem.amount) : Number(existingItem.amount);
+                        if (isNaN(nextAmount) || nextAmount <= 0) {
+                            throw new Error(`Invalid amount for ${existingItem.vendorName}. All payments must be greater than zero.`);
+                        }
+
+                        await tx.paymentBatchItem.update({
+                            where: { id: updatedItem.id },
+                            data: {
+                                amount: new Decimal(nextAmount),
+                                valueDate: updatedItem.valueDate ? new Date(updatedItem.valueDate) : existingItem.valueDate,
+                                transactionMode: updatedItem.transactionMode || existingItem.transactionMode,
+                                emailId: updatedItem.emailId !== undefined ? updatedItem.emailId : existingItem.emailId,
+                                vendorName: updatedItem.vendorName || existingItem.vendorName,
+                                accountNumber: updatedItem.accountNumber || existingItem.accountNumber,
+                                ifscCode: updatedItem.ifscCode || existingItem.ifscCode,
+                                bankName: updatedItem.bankName || existingItem.bankName,
+                            }
+                        });
+                    }
+                }
+
+                const existingItems = await tx.paymentBatchItem.findMany({ where: { batchId: id } });
+                if (existingItems.length === 0) {
+                    throw new Error('At least one payment item is required to submit');
+                }
+
+                for (const item of existingItems) {
+                    if (Number(item.amount) <= 0) {
+                        throw new Error(`All payments must have an amount greater than zero ("${item.vendorName}" is 0)`);
+                    }
+                    const mergedEmail = mergeBenEmails(item.emailId, effectiveBenEmails, effectiveFormat);
+                    await tx.paymentBatchItem.update({
+                        where: { id: item.id },
+                        data: {
+                            status: 'PENDING',
+                            emailId: mergedEmail
+                        }
+                    });
+                }
+            }
+
+            const finalItems = await tx.paymentBatchItem.findMany({ where: { batchId: id } });
+            const totalAmount = finalItems.reduce((sum, item) => sum.add(item.amount), new Decimal(0));
+
+            return await tx.paymentBatch.update({
+                where: { id },
+                data: {
+                    batchNumber: officialBatchNumber,
+                    status: 'PENDING',
+                    currency: effectiveCurrency,
+                    exportFormat: effectiveFormat,
+                    notes: effectiveNotes,
+                    benEmailIds: effectiveBenEmails,
+                    totalAmount,
+                    totalItems: finalItems.length,
+                    requestedAt: new Date(),
+                },
+                include: {
+                    items: { orderBy: { vendorName: 'asc' } },
+                    requestedBy: { select: { id: true, name: true, email: true } },
+                    reviewedBy: { select: { id: true, name: true, email: true } }
+                }
+            });
+        });
+
+        res.json({
+            message: 'Payment batch submitted for approval',
+            batch: submittedBatch
+        });
+
+        notifyApproversOfBatch(submittedBatch, 'Submitted for Review');
+    } catch (error: any) {
+        const isClientError = error.message?.includes('amount') || error.message?.includes('item') || error.message?.includes('greater than zero');
+        res.status(isClientError ? 400 : 500).json({
+            error: error.message || 'Failed to submit draft batch',
+            message: error.message
+        });
+    }
+};
+
+// ───────────────────────────────────────────────────────────────────────────
+// DELETE /payment-batches/:id — Cancel/delete a draft or pending batch
+// ───────────────────────────────────────────────────────────────────────────
+export const cancelBatch = async (req: Request, res: Response) => {
+    try {
+        const { id } = req.params;
+        const userId = (req as any).user?.id || 1;
+        const userRole = (req as any).user?.financeRole;
+
+        const batch = await prisma.paymentBatch.findUnique({
+            where: { id }
+        });
+
+        if (!batch) {
+            return res.status(404).json({ error: 'Payment batch not found' });
+        }
+
+        const isDraft = batch.status === 'DRAFT';
+
+        if (isDraft) {
+            if (batch.requestedById !== userId) {
+                return res.status(403).json({ error: 'Only the draft creator can delete this draft' });
+            }
+        } else {
+            if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
+                return res.status(403).json({ error: 'Admins and approvers cannot cancel pending batches. Only Finance Users can cancel their request.' });
+            }
+            if (batch.status !== 'PENDING') {
+                return res.status(400).json({ error: 'Only draft or pending batches can be cancelled or deleted' });
+            }
+            if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
+                return res.status(403).json({ error: 'Only the original requester or a Finance User can cancel this batch' });
+            }
+        }
+
+        await prisma.paymentBatch.delete({
+            where: { id }
+        });
+
+        res.json({
+            message: isDraft
+                ? `Draft ${batch.batchNumber} deleted successfully`
+                : `Batch ${batch.batchNumber} cancelled successfully`
+        });
+    } catch (error: any) {
+        res.status(500).json({ error: 'Failed to delete batch', message: error.message });
+    }
+};
+
+// ───────────────────────────────────────────────────────────────────────────
+// POST /payment-batches/:id/items — Add an item to a draft or pending batch
+// ───────────────────────────────────────────────────────────────────────────
+export const addBatchItem = async (req: Request, res: Response) => {
+    try {
+        const { id } = req.params;
+        const userId = (req as any).user?.id || 1;
+        const userRole = (req as any).user?.financeRole;
+
+        const batch = await prisma.paymentBatch.findUnique({
+            where: { id },
+            include: { items: true }
+        });
+
+        if (!batch) {
+            return res.status(404).json({ error: 'Payment batch not found' });
+        }
+
+        const isDraft = batch.status === 'DRAFT';
+
+        if (isDraft) {
+            if (batch.requestedById !== userId) {
+                return res.status(403).json({ error: 'Only the draft creator can modify this draft' });
+            }
+        } else {
+            if (userRole === 'FINANCE_ADMIN' || userRole === 'FINANCE_APPROVER') {
+                return res.status(403).json({ error: 'Admins and approvers cannot add items to pending batches. Only Finance Users can edit before approval.' });
+            }
+            if (batch.status !== 'PENDING') {
+                return res.status(400).json({ error: 'Items can only be added to draft or pending batches' });
+            }
+            if (batch.requestedById !== userId && userRole !== 'FINANCE_USER') {
+                return res.status(403).json({ error: 'Only the original requester or a Finance User can modify this batch' });
+            }
         }
 
         const {
@@ -865,7 +1121,8 @@ export const addBatchItem = async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Missing required payee fields (vendorName, accountNumber, ifscCode, bankName)' });
         }
 
-        if (!amount || parseFloat(amount) <= 0) {
+        const parsedAmount = amount !== undefined && amount !== null && amount !== '' ? parseFloat(amount) : 0;
+        if (isNaN(parsedAmount) || parsedAmount < 0 || (!isDraft && parsedAmount <= 0)) {
             return res.status(400).json({ error: 'Invalid amount' });
         }
 
@@ -886,7 +1143,7 @@ export const addBatchItem = async (req: Request, res: Response) => {
                     bpCode: bpCode || null,
                     emailId: emailId || null,
                     accountType: accountType || null,
-                    amount: new Decimal(parseFloat(amount)),
+                    amount: new Decimal(parsedAmount),
                     transactionMode,
                     valueDate: new Date(valueDate || new Date()),
                     status: 'PENDING'
